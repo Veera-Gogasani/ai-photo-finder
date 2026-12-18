@@ -394,3 +394,13 @@ select { padding: 6px 8px; border-radius: var(--r-sm); border: 1px solid var(--l
 .drop-hint { position: absolute; inset: 0; z-index: 3; display: grid; place-items: center; text-align: center; padding: 20px; border-radius: var(--r-lg);
   background: rgba(233,240,254,.94); border: 2px dashed var(--blue); color: var(--ink); font-family: var(--display); font-weight: 600; }
 .drop-tip { color: var(--muted); }
+
+/* ---------- Instant search (engine) ---------- */
+.instant { border-radius: 14px; padding: 14px; background: linear-gradient(150deg, #eaf0ff, #e6fbf5); border: 1px solid #c9d7fb; }
+.instant > * + * { margin-top: 10px; }
+.instant-head { display: flex; gap: 10px; align-items: center; }
+.instant-head > div { display: grid; font-size: 14px; color: var(--muted); }
+.instant-head b { color: var(--ink); font-family: var(--display); font-weight: 600; font-size: 15px; }
+.bolt { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; background: var(--ink); color: var(--frame); font-size: 18px; flex: none; }
+.instant-done { margin: 0; font-size: 14px; color: #0c6a40; }
+.spinner.light { border-color: rgba(255,255,255,.35); border-top-color: #fff; }

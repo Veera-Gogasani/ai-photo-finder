@@ -197,6 +197,21 @@ export default {
       }
 
       // ---- public read-only API ----
+      // Instant-search engine (Python server on the owner's PC): where the web app can reach it.
+      if (url.pathname === '/api/engine') {
+        if (req.method === 'POST') {
+          const key = req.headers.get('X-Engine-Key') || '';
+          const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key)))].map((b) => b.toString(16).padStart(2, '0')).join('');
+          if (!env.ENGINE_KEY_SHA256 || digest !== env.ENGINE_KEY_SHA256) return json(req, env, { error: 'Forbidden' }, 403);
+          const body = await req.json().catch(() => ({}));
+          const u = String(body.url || '');
+          if (!/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(u) && !/^https:\/\/[a-z0-9.-]+\.(hf\.space|onrender\.com|fly\.dev)$/.test(u)) return json(req, env, { error: 'Unsupported URL' }, 400);
+          await env.APF_KV.put('engine', JSON.stringify({ url: u, at: new Date().toISOString() }));
+          return json(req, env, { ok: true });
+        }
+        const e = await env.APF_KV.get('engine', 'json');
+        return json(req, env, e || { url: null }, 200, { 'Cache-Control': 'no-store' });
+      }
       if (url.pathname === '/api/status' || url.pathname === '/api/photos') {
         const owner = await env.APF_KV.get('owner', 'json');
         if (!owner) return json(req, env, { connected: false, error: 'Photo folder not connected yet' }, url.pathname === '/api/photos' ? 503 : 200);

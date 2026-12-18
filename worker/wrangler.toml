@@ -8,6 +8,8 @@ MS_CLIENT_ID = "abc13d2b-a41f-4578-9f49-b725f1319f8b" # app registration for per
 FOLDER_PATH = "VYBE-2026"
 OWNER_DRIVE_ID = "63ae66b251083acf"
 ALLOWED_ORIGINS = "https://veera-gogasani.github.io"
+# SHA-256 of the instant-search engine key (the key itself stays on the engine PC; the hash is safe to publish)
+ENGINE_KEY_SHA256 = "ef7a5a002bdfd4bc70448bd51920489dd858eaf1206fbba65325822117c46829"
 
 [[kv_namespaces]]
 binding = "APF_KV"

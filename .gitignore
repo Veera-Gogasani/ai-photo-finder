@@ -9,3 +9,9 @@ public/config.json
 .DS_Store
 coverage/
 public/__bench/
+engine/data/
+engine/models/
+engine/.venv/
+engine/engine.key
+engine/cloudflared*
+engine/__pycache__/

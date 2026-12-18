@@ -10,12 +10,13 @@ import { runFaceSearch } from './lib/search';
 import { downloadOne, downloadZip } from './lib/download';
 import CameraModal from './components/CameraModal';
 import { photosFromFiles, countFolders, filesFromDrop } from './lib/localFolder';
+import { cosinePercent, discoverEngine, engineHealth, instantMatch, type EngineHealth, type EngineMatch } from './lib/engine';
 import { loadApiPhotos } from './lib/photoApi';
 
 type Phase = 'loading' | 'setup' | 'signedOut' | 'connecting' | 'connected' | 'denied' | 'error';
 type Preset = keyof typeof SENSITIVITY_PRESETS;
 interface Result { faces: FaceObs[]; error?: string }
-interface Match { photo: PhotoItem; best: FaceHit; band: MatchBand; faceCount: number; confirmed: boolean; via: MatchSource }
+interface Match { photo: PhotoItem; best: FaceHit; band: MatchBand; faceCount: number; confirmed: boolean; via: MatchSource; engineFace?: string }
 
 const MOCK = import.meta.env.DEV && new URLSearchParams(window.location.search).has('mock');
 
@@ -46,6 +47,12 @@ export default function App() {
   const filesInputRef = useRef<HTMLInputElement>(null);
 
   const [references, setReferences] = useState<ReferenceFace[]>([]);
+  const refBlobs = useRef<Blob[]>([]); // reference photos as JPEG, for the instant engine (memory only)
+  const [engine, setEngine] = useState<{ url: string; health: EngineHealth } | null>(null);
+  const [instant, setInstant] = useState<EngineMatch[] | null>(null);
+  const [instantBusy, setInstantBusy] = useState(false);
+  const [instantPos, setInstantPos] = useState<string[]>([]);
+  const [instantNeg, setInstantNeg] = useState<string[]>([]);
   const reference = references[0] ?? null;
   // Learning from the employee's corrections (session memory only).
   const [confirmed, setConfirmed] = useState<Map<string, Float32Array>>(new Map());
@@ -195,6 +202,35 @@ export default function App() {
   };
 
   // Default source: the shared OneDrive folder served by the photo-folder API (no download, no sign-in).
+  // Look for the instant-search engine once photos come from the shared folder; refresh its status while it indexes.
+  useEffect(() => {
+    if (!cfg?.photoApiUrl) return;
+    let stop = false;
+    const look = async () => {
+      const e = engine ? await engineHealth(engine.url).then((h) => (h ? { url: engine.url, health: h } : null)) : await discoverEngine(cfg.photoApiUrl!);
+      if (!stop) setEngine(e);
+    };
+    look();
+    const t = setInterval(look, engine?.health.indexing ? 15000 : 60000);
+    return () => { stop = true; clearInterval(t); };
+  }, [cfg?.photoApiUrl, engine?.url, engine?.health.indexing]);
+
+  const runInstant = async (pos = instantPos, neg = instantNeg) => {
+    if (!engine || !refBlobs.current.length) return;
+    setInstantBusy(true);
+    try {
+      const t0 = Date.now();
+      const m = await instantMatch(engine.url, refBlobs.current, pos, neg);
+      setInstant(m);
+      setSearchDone(true);
+      setTookSecs(Math.max(1, Math.round((Date.now() - t0) / 1000)));
+    } catch (e) {
+      setToast(`${(e as Error).message} You can still use "Scan in my browser".`);
+    } finally {
+      setInstantBusy(false);
+    }
+  };
+
   const connectCloud = useCallback(async () => {
     if (!cfg?.photoApiUrl) return;
     setCloudState('loading');
@@ -238,7 +274,13 @@ export default function App() {
     try {
       const canvas = await blobToCanvas(blob, 1280);
       const ref = await extractReference(canvas);
-      setReferences((prev) => [...prev, ref].slice(0, 3));
+      const jpeg = await new Promise<Blob | null>((ok) => canvas.toBlob(ok, 'image/jpeg', 0.92));
+      setReferences((prev) => {
+        const next = [...prev, ref].slice(0, 3);
+        if (jpeg && prev.length < 3) refBlobs.current = [...refBlobs.current, jpeg].slice(0, 3);
+        return next;
+      });
+      setInstant(null);
       if (ref.faceCount > 1) setToast(`${ref.faceCount} faces found — using the largest one. For best results use a photo of just you.`);
     } catch (e) {
       setRefError((e as Error).message);
@@ -250,6 +292,10 @@ export default function App() {
   const clearFaceData = () => {
     abortRef.current?.abort();
     setReferences([]);
+    refBlobs.current = [];
+    setInstant(null);
+    setInstantPos([]);
+    setInstantNeg([]);
     setConfirmed(new Map());
     setRejected(new Map());
     setResults(new Map());
@@ -334,6 +380,18 @@ export default function App() {
   const deferredResults = useDeferredValue(results);
   const matches = useMemo(() => {
     const list: Match[] = [];
+    if (instant) {
+      // Instant engine results (cosine similarity from the stronger server model).
+      for (const m of instant) {
+        const photo = photoById.get(m.id);
+        if (!photo || instantNeg.includes(m.face)) continue;
+        const conf = instantPos.includes(m.face);
+        const p = conf ? 100 : cosinePercent(m.score);
+        list.push({ photo, best: { distance: 0.25 + (1 - p / 100) * 0.875, box: { x: m.box[0], y: m.box[1], width: m.box[2], height: m.box[3] } },
+          band: conf ? 'strong' : m.band, faceCount: m.faces, confirmed: conf, via: 'reference', engineFace: m.face });
+      }
+      return list.sort((a, b) => a.best.distance - b.best.distance);
+    }
     if (!refDescs.length) return list;
     const faces: { photoId: string; index: number; descriptor: Float32Array; alt?: Float32Array; flip?: Float32Array; clothing?: Float32Array }[] = [];
     const confIdx = new Map<string, number>();
@@ -361,7 +419,7 @@ export default function App() {
       list.push({ photo, best: { distance: m.distance, box: r.faces[m.index].box }, band, faceCount: r.faces.length, confirmed: m.via === 'confirmed', via: m.via });
     });
     return list.sort((a, b) => a.best.distance - b.best.distance);
-  }, [deferredResults, sens, photoById, refDescs, negDescs, confirmed, smartGroup, adaptive]);
+  }, [deferredResults, sens, photoById, refDescs, negDescs, confirmed, smartGroup, adaptive, instant, instantPos, instantNeg]);
   matchRefs.current = { refs: refDescs, negs: negDescs, strong: sens.strong, review: sens.review };
   useEffect(() => {
     if (!searching) return;
@@ -378,12 +436,31 @@ export default function App() {
     return r.faces.reduce((a, b) => (faceScore(b, refDescs, negDescs) < faceScore(a, refDescs, negDescs) ? b : a));
   };
   const markMe = (id: string) => {
+    const em = instant && matches.find((x) => x.photo.id === id)?.engineFace;
+    if (em) {
+      const pos = [...new Set([...instantPos, em])];
+      setInstantPos(pos);
+      setToast('Thanks — using this photo to find more of you.');
+      runInstant(pos, instantNeg);
+      return;
+    }
     const f = bestFaceOf(id);
     if (!f) return;
     setConfirmed((prev) => new Map(prev).set(id, f.descriptor));
     setToast('Thanks — using this photo to find more of you.');
   };
   const markNotMe = (id: string) => {
+    const em = instant && matches.find((x) => x.photo.id === id)?.engineFace;
+    if (em) {
+      const neg = [...new Set([...instantNeg, em])];
+      const pos = instantPos.filter((k) => k !== em);
+      setInstantNeg(neg);
+      setInstantPos(pos);
+      setSelected((prev) => { const n = new Set(prev); n.delete(id); return n; });
+      setToast('Removed. Similar-looking faces will be filtered out.');
+      runInstant(pos, neg);
+      return;
+    }
     const f = bestFaceOf(id);
     if (!f) return;
     setConfirmed((prev) => { const n = new Map(prev); n.delete(id); return n; });
@@ -654,7 +731,7 @@ export default function App() {
                         {references.map((r, i) => (
                           <div className="ref-chip" key={i}>
                             <span className="framed"><img src={r.preview} alt={`Reference ${i + 1}`} /><Brackets /></span>
-                            <button className="ref-x" aria-label="Remove this reference photo" onClick={() => setReferences((prev) => prev.filter((_, j) => j !== i))}>✕</button>
+                            <button className="ref-x" aria-label="Remove this reference photo" onClick={() => { setReferences((prev) => prev.filter((_, j) => j !== i)); refBlobs.current = refBlobs.current.filter((_, j) => j !== i); setInstant(null); }}>✕</button>
                           </div>
                         ))}
                         {references.length < 3 && (
@@ -700,7 +777,27 @@ export default function App() {
                   <div className="step-mark">{searchDone ? '✓' : '3'}</div>
                   <div className="step-body">
                     <h3>Search the photos</h3>
-                    {searching ? (
+                    {engine && engine.health.indexed > 0 && !searching && (
+                      <div className="instant">
+                        <div className="instant-head">
+                          <span className="bolt" aria-hidden="true">⚡</span>
+                          <div>
+                            <b>Instant search is on</b>
+                            <span>{engine.health.indexing
+                              ? `Indexing photos: ${engine.health.done.toLocaleString()} of ${engine.health.total.toLocaleString()} ready`
+                              : `${engine.health.indexed.toLocaleString()} photos ready, ${engine.health.faces.toLocaleString()} faces`}</span>
+                          </div>
+                        </div>
+                        <button className="btn btn-primary btn-lg" disabled={!reference || instantBusy} onClick={() => runInstant()}>
+                          {instantBusy ? <><span className="spinner sm light" /> Searching…</> : instant ? 'Search again' : 'Find my photos instantly'}
+                        </button>
+                        {instant && !instantBusy && (
+                          <p className="instant-done">✓ Found <b>{matches.filter((m) => m.band !== 'review').length}</b> photo{matches.filter((m) => m.band !== 'review').length === 1 ? '' : 's'} with you in {tookSecs || 1}s, using the high-accuracy face model.</p>
+                        )}
+                        <button className="link small" disabled={!reference} onClick={() => { setInstant(null); startSearch(false); }}>Scan in my browser instead</button>
+                      </div>
+                    )}
+                    {engine && engine.health.indexed > 0 && !searching ? null : searching ? (
                       <button className="btn btn-outline btn-lg" onClick={() => abortRef.current?.abort()}>Stop search</button>
                     ) : (
                       <button className="btn btn-primary btn-lg" disabled={!reference || indexing || !photos.length} onClick={() => startSearch(false)}>
@@ -708,7 +805,7 @@ export default function App() {
                       </button>
                     )}
                     {indexing && reference && <p className="muted small">Waiting for the folder index to finish…</p>}
-                    {(searching || searchDone) && (
+                    {(searching || (searchDone && !instant)) && (
                       <ScanProgress
                         searching={searching}
                         done={searchDone}
@@ -772,8 +869,8 @@ export default function App() {
                 <div>
                   <h2>{matches.length ? 'Photos with you' : 'Your photos will appear here'}</h2>
                   <div className="metrics">
-                    <Metric value={processed} label={`of ${photos.length.toLocaleString()} scanned`} />
-                    <Metric value={facesDetected} label="faces checked" />
+                    <Metric value={instant && engine ? engine.health.indexed : processed} label={`of ${photos.length.toLocaleString()} scanned`} />
+                    <Metric value={instant && engine ? engine.health.faces : facesDetected} label="faces checked" />
                     <Metric value={confident} label="photos with you" strong />
                     {counts.review > 0 && <Metric value={counts.review} label="to check" />}
                   </div>
