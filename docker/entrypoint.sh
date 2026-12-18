@@ -10,7 +10,8 @@ cat > /usr/share/nginx/html/config.json <<JSON
   "sharePointFolderUrl": "$(esc "${SHAREPOINT_FOLDER_URL:-}")",
   "redirectUri": "$(esc "${REDIRECT_URI:-}")",
   "appName": "$(esc "${APP_NAME:-AI Photo Finder}")",
-  "photoFolderLink": "$(esc "${PHOTO_FOLDER_LINK:-}")"
+  "photoFolderLink": "$(esc "${PHOTO_FOLDER_LINK:-}")",
+  "photoApiUrl": "$(esc "${PHOTO_API_URL:-}")"
 }
 JSON
 exec nginx -g 'daemon off;'

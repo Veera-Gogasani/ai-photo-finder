@@ -32,6 +32,7 @@ jobs:
           VITE_SHAREPOINT_FOLDER_URL: ${{ secrets.SHAREPOINT_FOLDER_URL }}
           VITE_REDIRECT_URI: ${{ vars.REDIRECT_URI }}
           VITE_PHOTO_FOLDER_LINK: ${{ secrets.PHOTO_FOLDER_LINK }}
+          VITE_PHOTO_API_URL: ${{ vars.PHOTO_API_URL }}
           VITE_BASE_PATH: /${{ github.event.repository.name }}/
         run: npm run build
       - uses: actions/configure-pages@v5

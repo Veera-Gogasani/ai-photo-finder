@@ -17,6 +17,8 @@ export interface AppConfig {
   appName: string;
   /** Optional public link to the photo folder (e.g. OneDrive "Anyone with the link") for the download step. */
   photoFolderLink: string;
+  /** Optional photo-folder API (Cloudflare Worker) that lists a OneDrive folder automatically. */
+  photoApiUrl: string;
 }
 
 let cached: AppConfig | null = null;
@@ -30,6 +32,7 @@ function fromEnv(): Partial<AppConfig> {
     redirectUri: env.VITE_REDIRECT_URI,
     appName: env.VITE_APP_NAME,
     photoFolderLink: env.VITE_PHOTO_FOLDER_LINK,
+    photoApiUrl: env.VITE_PHOTO_API_URL,
   };
 }
 
@@ -59,6 +62,7 @@ export async function loadConfig(): Promise<AppConfig> {
     redirectUri: merged.redirectUri ?? defaultRedirect,
     appName: merged.appName ?? 'AI Photo Finder',
     photoFolderLink: merged.photoFolderLink ?? '',
+    photoApiUrl: (merged.photoApiUrl ?? '').replace(/\/+$/, ''),
   };
   return cached;
 }

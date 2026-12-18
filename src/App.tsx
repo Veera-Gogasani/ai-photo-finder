@@ -9,6 +9,7 @@ import { runFaceSearch } from './lib/search';
 import { downloadOne, downloadZip } from './lib/download';
 import CameraModal from './components/CameraModal';
 import { photosFromFiles, countFolders } from './lib/localFolder';
+import { loadApiPhotos } from './lib/photoApi';
 
 type Phase = 'loading' | 'setup' | 'signedOut' | 'connecting' | 'connected' | 'denied' | 'error';
 type Preset = keyof typeof SENSITIVITY_PRESETS;
@@ -28,7 +29,8 @@ export default function App() {
   const [photos, setPhotos] = useState<PhotoItem[]>([]);
   const [crawl, setCrawl] = useState<CrawlProgress | null>(null);
   const [indexing, setIndexing] = useState(false);
-  const [source, setSource] = useState<'sharepoint' | 'local' | null>(null);
+  const [source, setSource] = useState<'sharepoint' | 'local' | 'cloud' | null>(null);
+  const [cloudState, setCloudState] = useState<'idle' | 'loading' | 'unavailable'>('idle');
   const [authError, setAuthError] = useState('');
   const [srcTab, setSrcTab] = useState<'folder' | 'sharepoint' | 'device'>('folder');
   // Optional per-device overrides of the configured sources (not secret; stored in this browser only).
@@ -166,6 +168,33 @@ export default function App() {
     setPhase('connected');
   };
 
+  // Default source: the shared OneDrive folder served by the photo-folder API (no download, no sign-in).
+  const connectCloud = useCallback(async () => {
+    if (!cfg?.photoApiUrl) return;
+    setCloudState('loading');
+    try {
+      const r = await loadApiPhotos(cfg.photoApiUrl);
+      if (!r || !r.photos.length) { setCloudState('unavailable'); return; }
+      setSource('cloud');
+      setFolder({ driveId: 'api', itemId: 'api', name: r.index.folderName });
+      setPhotos(r.photos);
+      setCrawl({ foldersScanned: r.index.folders, foldersQueued: 0, photosFound: r.photos.length, currentFolder: '' });
+      setIndexing(false);
+      setResults(new Map()); setSelected(new Set()); setProcessed(0); setFacesDetected(0); setSearchDone(false);
+      setPhase('connected');
+      setCloudState('idle');
+    } catch {
+      setCloudState('unavailable');
+    }
+  }, [cfg]);
+  const cloudTried = useRef(false);
+  useEffect(() => {
+    if (phase === 'signedOut' && cfg?.photoApiUrl && !account && !cloudTried.current) {
+      cloudTried.current = true;
+      connectCloud();
+    }
+  }, [phase, cfg, account, connectCloud]);
+
   // Auto-connect right after returning from Microsoft sign-in.
   const autoTried = useRef(false);
   useEffect(() => {
@@ -216,7 +245,7 @@ export default function App() {
     setProcessed(0);
     setFacesDetected(0);
     try {
-      await runFaceSearch(source === 'local' ? null : clientRef.current, photos, reference.descriptor, (r) => {
+      await runFaceSearch(source === 'sharepoint' ? clientRef.current : null, photos, reference.descriptor, (r) => {
         setProcessed((n) => n + 1);
         setFacesDetected((n) => n + r.hits.length);
         setResults((prev) => new Map(prev).set(r.photo.id, { hits: r.hits, best: bestHit(r.hits), error: r.error }));
@@ -347,7 +376,7 @@ export default function App() {
                 <h3>Choose your photos</h3>
                 {connected ? (
                   <>
-                    <div className="status ok">● {source === 'local' ? 'Using photos from this device:' : 'Connected to'} <b>{folder?.name}</b></div>
+                    <div className="status ok">● {source === 'local' ? 'Using photos from this device:' : source === 'cloud' ? 'Connected to shared folder' : 'Connected to'} <b>{folder?.name}</b></div>
                     <p className="muted">
                       {indexing
                         ? `Indexing folders… ${crawl?.foldersScanned ?? 0} folder(s) scanned, ${photos.length} photo(s) found`
@@ -370,6 +399,16 @@ export default function App() {
                       ))}
                     </div>
 
+                    {srcTab === 'folder' && cfg?.photoApiUrl && (
+                      <>
+                        <p className="muted small">Photos load straight from the shared <b>VYBE 2026</b> folder — no download, no sign-in.</p>
+                        <button className="btn btn-primary btn-lg" onClick={connectCloud} disabled={cloudState === 'loading'}>
+                          {cloudState === 'loading' ? 'Loading event photos…' : 'Load event photos'}
+                        </button>
+                        {cloudState === 'unavailable' && <div className="alert alert-warn">The shared folder isn't available right now. Use the download option below instead.</div>}
+                        <div className="or"><span>or download</span></div>
+                      </>
+                    )}
                     {srcTab === 'folder' && (
                       <>
                         <ol className="howto">
@@ -581,7 +620,7 @@ function useThumb(photo: PhotoItem, client: GraphClient | null, large = false) {
   }, [photo.file]);
   const retried = useRef(false);
   const onError = async () => {
-    if (retried.current || !client || photo.file) return;
+    if (retried.current || !client || photo.file || photo.apiBase) return;
     retried.current = true;
     const t = await refreshThumb(client, photo).catch(() => undefined);
     if (t?.url) setSrc(t.url);

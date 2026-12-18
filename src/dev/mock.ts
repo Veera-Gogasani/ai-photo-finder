@@ -19,6 +19,7 @@ export const mockConfig: AppConfig = {
   redirectUri: window.location.origin,
   appName: 'AI Photo Finder (demo data)',
   photoFolderLink: 'https://example.com/photos',
+  photoApiUrl: '',
 };
 export const mockAccount = { name: 'Demo Employee', username: 'demo@contoso.com', homeAccountId: 'x', environment: 'x', tenantId: 'x', localAccountId: 'x' };
 

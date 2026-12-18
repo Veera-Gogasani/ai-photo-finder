@@ -36,6 +36,14 @@ async function imageForAnalysis(client: GraphClient | null, p: PhotoItem, signal
     }
     return p.file;
   }
+  if (p.apiBase) {
+    const id = encodeURIComponent(p.id);
+    for (const u of [`${p.apiBase}/api/thumb/${id}?size=c1600x1600`, `${p.apiBase}/api/thumb/${id}?size=large`]) {
+      try { return await fetchBlob(u, signal); } catch (e) { if ((e as Error).name === 'AbortError') throw e; }
+    }
+    if (/\.(heic|heif)$/i.test(p.name)) throw new Error('No preview available for this HEIC photo');
+    return fetchBlob(`${p.apiBase}/api/file/${id}`, signal);
+  }
   if (!client) throw new Error('Not connected to SharePoint');
   if (p.thumbLarge?.url) {
     try {

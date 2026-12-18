@@ -38,6 +38,7 @@ export interface PhotoItem {
   thumbSmall?: Thumb; // gallery
   thumbLarge?: Thumb; // face detection
   file?: File; // set when the photo comes from a folder on the employee's device
+  apiBase?: string; // set when the photo is served by the photo-folder API (personal OneDrive backend)
 }
 
 export const IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif'];

@@ -18,6 +18,11 @@ function saveBlob(blob: Blob, filename: string) {
 
 export async function fetchOriginal(client: GraphClient | null, p: PhotoItem, signal?: AbortSignal): Promise<Blob> {
   if (p.file) return p.file; // already on this device — exact original bytes
+  if (p.apiBase) {
+    const res = await fetch(`${p.apiBase}/api/file/${encodeURIComponent(p.id)}`, { signal });
+    if (!res.ok) throw new Error(`Could not download ${p.name} (${res.status})`);
+    return res.blob();
+  }
   if (!client) throw new Error('Not connected to SharePoint');
   const url = await getDownloadUrl(client, p);
   const res = await fetch(url, { signal });

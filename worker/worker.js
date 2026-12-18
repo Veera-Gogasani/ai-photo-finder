@@ -1,0 +1,200 @@
+// AI Photo Finder — photo folder API on Cloudflare Workers (free plan, no dependencies).
+//
+// The folder owner authorizes ONCE with their personal Microsoft account (OAuth 2.0 auth-code + PKCE,
+// public client — no client secret). The refresh token is kept in Workers KV and used to READ one
+// OneDrive folder and all its sub-folders. Employees never sign in: they receive the photo list,
+// thumbnails and originals of that folder only. Nothing is written to OneDrive.
+//
+// Bindings / variables (Settings → Variables):
+//   APF_KV          KV namespace binding (required)
+//   MS_CLIENT_ID    app registration (personal Microsoft accounts) — required
+//   FOLDER_PATH     folder inside the owner's OneDrive, e.g. VYBE-2026
+//   OWNER_DRIVE_ID  only this OneDrive may be connected (e.g. 63ae66b251083acf)
+//   ALLOWED_ORIGINS comma-separated web origins allowed to call the API
+
+const AUTH = 'https://login.microsoftonline.com/consumers/oauth2/v2.0';
+const GRAPH = 'https://graph.microsoft.com/v1.0';
+const SCOPES = 'Files.Read User.Read offline_access';
+const IMG = /\.(jpe?g|png|webp|heic|heif)$/i;
+const RESCAN_MS = 15 * 60 * 1000;
+
+const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const rand = (n) => b64url(crypto.getRandomValues(new Uint8Array(n)));
+
+function corsHeaders(req, env) {
+  const o = req.headers.get('Origin');
+  const allowed = (env.ALLOWED_ORIGINS || 'https://veera-gogasani.github.io').split(',').map((s) => s.trim());
+  if (o && (allowed.includes(o) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(o))) {
+    return { 'Access-Control-Allow-Origin': o, Vary: 'Origin' };
+  }
+  return {};
+}
+const json = (req, env, body, status = 200, extra = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', ...corsHeaders(req, env), ...extra } });
+const page = (status, title, msg) =>
+  new Response(`<!doctype html><meta name=viewport content="width=device-width"><title>${title}</title><body style="font-family:Segoe UI,system-ui;max-width:560px;margin:60px auto;padding:0 20px;color:#0f1b33"><h2 style="color:#0b1f44">${title}</h2><p style="line-height:1.6">${msg}</p></body>`, { status, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+
+async function tokenRequest(env, params) {
+  const res = await fetch(`${AUTH}/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: env.MS_CLIENT_ID, scope: SCOPES, ...params }),
+  });
+  const body = await res.json();
+  if (!res.ok) throw new Error(body.error_description || body.error || `token ${res.status}`);
+  return body;
+}
+
+async function getAccess(env) {
+  const cached = await env.APF_KV.get('access', 'json');
+  if (cached && Date.now() < cached.exp - 60_000) return cached.token;
+  const state = await env.APF_KV.get('owner', 'json');
+  if (!state?.refresh_token) throw Object.assign(new Error('Photo folder not connected yet'), { status: 503 });
+  const t = await tokenRequest(env, { grant_type: 'refresh_token', refresh_token: state.refresh_token });
+  await env.APF_KV.put('access', JSON.stringify({ token: t.access_token, exp: Date.now() + t.expires_in * 1000 }), { expirationTtl: Math.max(60, t.expires_in) });
+  if (t.refresh_token && t.refresh_token !== state.refresh_token) {
+    await env.APF_KV.put('owner', JSON.stringify({ ...state, refresh_token: t.refresh_token }));
+  }
+  return t.access_token;
+}
+
+async function graph(env, url, init = {}) {
+  for (let attempt = 0; ; attempt++) {
+    const token = await getAccess(env);
+    const res = await fetch(url.startsWith('http') ? url : GRAPH + url, { ...init, headers: { Authorization: `Bearer ${token}`, ...(init.headers || {}) } });
+    if ([429, 503].includes(res.status) && attempt < 2) {
+      await new Promise((r) => setTimeout(r, Math.min(5, Number(res.headers.get('Retry-After')) || 1) * 1000));
+      continue;
+    }
+    if (res.status === 401 && attempt === 0) { await env.APF_KV.delete('access'); continue; }
+    return res;
+  }
+}
+async function graphJson(env, url) {
+  const res = await graph(env, url);
+  if (!res.ok) throw Object.assign(new Error(`Graph ${res.status}: ${(await res.text()).slice(0, 200)}`), { status: res.status });
+  return res.json();
+}
+
+// Recursive scan of the folder and every sub-folder, following @odata.nextLink.
+async function scan(env) {
+  const folderPath = env.FOLDER_PATH || 'VYBE-2026';
+  const enc = folderPath.split('/').map(encodeURIComponent).join('/');
+  const root = await graphJson(env, `/me/drive/root:/${enc}?$select=id,name,folder`);
+  if (!root.folder) throw new Error('Configured path is not a folder');
+  const photos = [];
+  const queue = [{ id: root.id, path: root.name }];
+  let folders = 0;
+  while (queue.length) {
+    const batch = queue.splice(0, 6); // a few folders in parallel
+    await Promise.all(batch.map(async (f) => {
+      folders++;
+      let next = `/me/drive/items/${f.id}/children?$top=999&$select=id,name,size,file,folder`;
+      while (next) {
+        const pg = await graphJson(env, next);
+        for (const it of pg.value || []) {
+          if (it.folder) queue.push({ id: it.id, path: `${f.path}/${it.name}` });
+          else if (it.file && IMG.test(it.name)) photos.push({ id: it.id, name: it.name, folderPath: f.path, size: it.size || 0 });
+        }
+        next = pg['@odata.nextLink'];
+      }
+    }));
+  }
+  photos.sort((a, b) => (a.folderPath + '/' + a.name).localeCompare(b.folderPath + '/' + b.name));
+  const index = { folderName: root.name, folders, scannedAt: new Date().toISOString(), photos };
+  await env.APF_KV.put('index', JSON.stringify(index));
+  return index;
+}
+async function getIndex(env, ctx, { wait = false } = {}) {
+  const index = await env.APF_KV.get('index', 'json');
+  const stale = !index || Date.now() - Date.parse(index.scannedAt) > RESCAN_MS;
+  if (!index) return scan(env);
+  if (stale) {
+    const lock = await env.APF_KV.get('scanlock');
+    if (!lock) {
+      await env.APF_KV.put('scanlock', '1', { expirationTtl: 120 });
+      const p = scan(env).catch((e) => console.log('rescan failed', e.message));
+      if (wait) await p; else ctx.waitUntil(p);
+    }
+  }
+  return index;
+}
+
+export default {
+  async fetch(req, env, ctx) {
+    const url = new URL(req.url);
+    const base = `${url.protocol}//${url.host}`;
+    try {
+      if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: { ...corsHeaders(req, env), 'Access-Control-Allow-Methods': 'GET', 'Access-Control-Max-Age': '86400' } });
+      if (url.pathname === '/') {
+        const owner = await env.APF_KV.get('owner', 'json');
+        return json(req, env, { service: 'AI Photo Finder photo API', connected: !!owner });
+      }
+
+      // ---- one-time owner authorization ----
+      if (url.pathname === '/auth/start') {
+        if (!env.MS_CLIENT_ID) return page(500, 'Not configured', 'MS_CLIENT_ID is missing.');
+        const verifier = rand(32);
+        const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+        const state = rand(16);
+        await env.APF_KV.put(`pkce:${state}`, verifier, { expirationTtl: 600 });
+        const q = new URLSearchParams({ client_id: env.MS_CLIENT_ID, response_type: 'code', redirect_uri: `${base}/auth/callback`, scope: SCOPES, state, code_challenge: challenge, code_challenge_method: 'S256', prompt: 'select_account' });
+        return Response.redirect(`${AUTH}/authorize?${q}`, 302);
+      }
+      if (url.pathname === '/auth/callback') {
+        if (url.searchParams.get('error')) return page(400, 'Not authorized', `Microsoft said: ${String(url.searchParams.get('error_description') || url.searchParams.get('error')).replace(/[<>&]/g, '')}`);
+        const state = url.searchParams.get('state') || '';
+        const verifier = await env.APF_KV.get(`pkce:${state}`);
+        await env.APF_KV.delete(`pkce:${state}`);
+        if (!verifier) return page(400, 'Link expired', 'Please click Authorize again.');
+        const t = await tokenRequest(env, { grant_type: 'authorization_code', code: url.searchParams.get('code') || '', redirect_uri: `${base}/auth/callback`, code_verifier: verifier });
+        const drive = await (await fetch(`${GRAPH}/me/drive?$select=id,owner`, { headers: { Authorization: `Bearer ${t.access_token}` } })).json();
+        const driveId = String(drive.id || '').toLowerCase();
+        if (env.OWNER_DRIVE_ID && driveId !== env.OWNER_DRIVE_ID.toLowerCase()) {
+          return page(403, 'Wrong account', 'This Microsoft account does not own the photo folder. Please sign in with the account that owns it.');
+        }
+        await env.APF_KV.put('owner', JSON.stringify({ refresh_token: t.refresh_token, driveId, connectedAt: new Date().toISOString() }));
+        await env.APF_KV.put('access', JSON.stringify({ token: t.access_token, exp: Date.now() + t.expires_in * 1000 }), { expirationTtl: Math.max(60, t.expires_in) });
+        await env.APF_KV.delete('index');
+        let summary = '';
+        try { const idx = await scan(env); summary = ` Found <b>${idx.photos.length}</b> photos in <b>${idx.folders}</b> folder(s).`; } catch (e) { summary = ` (First scan: ${String(e.message).replace(/[<>&]/g, '')})`; }
+        return page(200, 'Photo folder connected ✔', `AI Photo Finder can now read <b>${env.FOLDER_PATH || 'VYBE-2026'}</b> (read-only).${summary} You can close this tab.<br><br>To revoke later: account.microsoft.com → Privacy → Apps and services.`);
+      }
+
+      // ---- public read-only API ----
+      if (url.pathname === '/api/status' || url.pathname === '/api/photos') {
+        const owner = await env.APF_KV.get('owner', 'json');
+        if (!owner) return json(req, env, { connected: false, error: 'Photo folder not connected yet' }, url.pathname === '/api/photos' ? 503 : 200);
+        const index = await getIndex(env, ctx);
+        if (url.pathname === '/api/status') return json(req, env, { connected: true, folderName: index.folderName, photos: index.photos.length, folders: index.folders, scannedAt: index.scannedAt });
+        return json(req, env, index, 200, { 'Cache-Control': 'no-store' });
+      }
+      let m = url.pathname.match(/^\/api\/(thumb|file)\/([^/]+)$/);
+      if (m) {
+        const id = decodeURIComponent(m[2]);
+        const index = await env.APF_KV.get('index', 'json');
+        const p = index?.photos.find((x) => x.id === id);
+        if (!p) return json(req, env, { error: 'Not found' }, 404); // only photos inside the configured folder
+        if (m[1] === 'thumb') {
+          const size = ['medium', 'large', 'c1600x1600'].includes(url.searchParams.get('size')) ? url.searchParams.get('size') : 'large';
+          const cache = caches.default;
+          const key = new Request(`${base}/__thumb/${encodeURIComponent(id)}/${size}`);
+          const hit = await cache.match(key);
+          if (hit) { const r = new Response(hit.body, hit); Object.entries(corsHeaders(req, env)).forEach(([k, v]) => r.headers.set(k, v)); return r; }
+          const up = await graph(env, `/me/drive/items/${p.id}/thumbnails/0/${size}/content`);
+          if (!up.ok) return json(req, env, { error: 'Preview not available' }, up.status === 404 ? 404 : 502);
+          const res = new Response(up.body, { headers: { 'Content-Type': up.headers.get('content-type') || 'image/jpeg', 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff', ...corsHeaders(req, env) } });
+          ctx.waitUntil(cache.put(key, res.clone()));
+          return res;
+        }
+        const up = await graph(env, `/me/drive/items/${p.id}/content`);
+        if (!up.ok) return json(req, env, { error: 'File not available' }, 502);
+        return new Response(up.body, { headers: { 'Content-Type': up.headers.get('content-type') || 'application/octet-stream', 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(p.name)}`, 'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff', ...corsHeaders(req, env) } });
+      }
+      return json(req, env, { error: 'Not found' }, 404);
+    } catch (e) {
+      console.log(url.pathname, e.message);
+      return json(req, env, { error: e.status === 503 ? e.message : 'Server error' }, e.status === 503 ? 503 : 500);
+    }
+  },
+};

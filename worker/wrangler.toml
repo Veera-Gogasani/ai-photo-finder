@@ -1,0 +1,13 @@
+name = "ai-photo-finder-api"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+FOLDER_PATH = "VYBE-2026"
+OWNER_DRIVE_ID = "63ae66b251083acf"
+ALLOWED_ORIGINS = "https://veera-gogasani.github.io"
+# MS_CLIENT_ID is set in the dashboard (Settings → Variables)
+
+[[kv_namespaces]]
+binding = "APF_KV"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
