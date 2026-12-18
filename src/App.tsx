@@ -615,23 +615,24 @@ export default function App() {
                         ? <div className="quality good">✓ Clear, well lit and facing the camera.</div>
                         : <div className="quality fair"><b>Usable, but could be clearer:</b><ul>{last.tips.map((t) => <li key={t}>{t}</li>)}</ul>Retake it, or add another photo.</div>;
                     })()}
-                    {references.length === 0 && (
-                      <>
-                        <div className="selfie-frame" aria-hidden="true"><Brackets /><span className="selfie-oval" /></div>
-                        <ul className="tips">
-                          <li>Face a window or light, with no strong shadows</li>
-                          <li>Look straight at the camera</li>
-                          <li>No sunglasses, mask or cap, and only you in the photo</li>
+                    {references.length === 0 ? (
+                      <div className="tips">
+                        <div className="tips-title">For the best results</div>
+                        <ul>
+                          <li>☀️ Face a window or light — no strong shadows</li>
+                          <li>🙂 Look straight at the camera, face filling the oval</li>
+                          <li>🕶️ Remove sunglasses, mask or cap</li>
+                          <li>👤 Only you in the photo</li>
+                          <li>📸 Tip: add 2–3 photos (front, slight left, slight right)</li>
                         </ul>
-                      </>
-                    )}
-                    {references.length > 0 && references.length < 3 && (
-                      <p className="muted small">Optional: add {3 - references.length} more from a slightly different angle, or with/without glasses, to find more photos.</p>
+                      </div>
+                    ) : references.length < 3 && (
+                      <p className="muted small">Optional: add {3 - references.length} more photo{3 - references.length > 1 ? 's' : ''} — a slightly different angle, or with/without glasses — to find more of your photos.</p>
                     )}
                     {references.length < 3 && (
                       <div className="btn-row">
-                        <button className={`btn ${references.length ? 'btn-outline' : 'btn-primary'}`} disabled={!connected || refBusy} onClick={takeSelfie}>Take a selfie</button>
-                        <button className="btn btn-outline" disabled={!connected || refBusy} onClick={() => fileRef.current?.click()}>Upload photo</button>
+                        <button className="btn btn-outline" disabled={!connected || refBusy} onClick={() => fileRef.current?.click()}>Upload Reference Photo</button>
+                        <button className="btn btn-outline" disabled={!connected || refBusy} onClick={takeSelfie}>Take a Selfie</button>
                       </div>
                     )}
                     <input ref={selfieRef} type="file" accept="image/*" capture="user" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) handleReference(f); e.target.value = ''; }} />
@@ -695,6 +696,19 @@ export default function App() {
             </aside>
 
             <section className="results-col" aria-label="Your photos">
+              {references.length > 0 && (matches.length > 0 || searching) && (
+                <div className="ref-showcase">
+                  <div className="ref-showcase-faces">
+                    {references.map((r, i) => (
+                      <span className="framed" key={i}><img src={r.preview} alt={`Reference photo ${i + 1}`} /><Brackets /></span>
+                    ))}
+                  </div>
+                  <div>
+                    <div className="ref-showcase-label">Searching for this face</div>
+                    <div className="muted small">{references.length} reference photo{references.length > 1 ? 's' : ''}{confirmed.size ? `, plus ${confirmed.size} photo${confirmed.size > 1 ? 's' : ''} you confirmed` : ''}</div>
+                  </div>
+                </div>
+              )}
               <div className="results-head">
                 <div>
                   <h2>{matches.length ? 'Photos with you' : 'Your photos will appear here'}</h2>
@@ -715,9 +729,17 @@ export default function App() {
 
               {matches.length === 0 && (
                 <div className="empty">
-                  <div className="empty-frame" aria-hidden="true"><Brackets /></div>
+                  {references.length > 0 ? (
+                    <div className="empty-ref">
+                      {references.map((r, i) => (
+                        <span className={`empty-frame ${i ? 'small' : ''}`} key={i}><img src={r.preview} alt={`Reference photo ${i + 1}`} /><Brackets /></span>
+                      ))}
+                    </div>
+                  ) : <div className="empty-frame" aria-hidden="true"><Brackets /></div>}
+                  {references.length > 0 && !searching && !searchDone && <h3>Ready to search for this face</h3>}
                   {searching ? <p>Scanning… photos with your face will show up here as soon as they're found.</p>
                     : searchDone ? <p>No photos with your face yet. Try <b>Relaxed</b> sensitivity in Search options, or add a clearer selfie.</p>
+                    : references.length > 0 ? <p>Click <b>Find my photos</b> on the left. Every photo where this face appears, alone or in a group, will show up here.</p>
                     : <p>Only photos where your face is found, alone or in a group, are shown here. Photos without you are never listed.</p>}
                 </div>
               )}
