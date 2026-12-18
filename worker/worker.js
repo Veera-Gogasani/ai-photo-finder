@@ -18,6 +18,22 @@ const SCOPES = 'Files.Read User.Read offline_access';
 const IMG = /\.(jpe?g|png|webp|heic|heif)$/i;
 const RESCAN_MS = 15 * 60 * 1000;
 
+// Per-isolate memo so busy endpoints (thumbnails) don't re-parse the whole index on every
+// request — keeps CPU time inside the free plan's per-request limit even with thousands of photos.
+let memo = { at: 0, scannedAt: '', byId: new Map() };
+async function photoById(env, id) {
+  if (Date.now() - memo.at > 60_000 || !memo.byId.size) {
+    const meta = await env.APF_KV.get('meta', 'json');
+    if (!memo.byId.size || !meta || meta.scannedAt !== memo.scannedAt) {
+      const index = await env.APF_KV.get('index', 'json');
+      memo = { at: Date.now(), scannedAt: index?.scannedAt || '', byId: new Map((index?.photos || []).map((p) => [p.id, p])) };
+    } else {
+      memo.at = Date.now();
+    }
+  }
+  return memo.byId.get(id);
+}
+
 const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const rand = (n) => b64url(crypto.getRandomValues(new Uint8Array(n)));
 
@@ -103,21 +119,23 @@ async function scan(env) {
   photos.sort((a, b) => (a.folderPath + '/' + a.name).localeCompare(b.folderPath + '/' + b.name));
   const index = { folderName: root.name, folders, scannedAt: new Date().toISOString(), photos };
   await env.APF_KV.put('index', JSON.stringify(index));
+  await env.APF_KV.put('meta', JSON.stringify({ folderName: index.folderName, folders, count: photos.length, scannedAt: index.scannedAt }));
   return index;
 }
-async function getIndex(env, ctx, { wait = false } = {}) {
-  const index = await env.APF_KV.get('index', 'json');
-  const stale = !index || Date.now() - Date.parse(index.scannedAt) > RESCAN_MS;
-  if (!index) return scan(env);
-  if (stale) {
+async function getMeta(env, ctx) {
+  let meta = await env.APF_KV.get('meta', 'json');
+  if (!meta) {
+    const idx = await scan(env);
+    return { folderName: idx.folderName, folders: idx.folders, count: idx.photos.length, scannedAt: idx.scannedAt };
+  }
+  if (Date.now() - Date.parse(meta.scannedAt) > RESCAN_MS) {
     const lock = await env.APF_KV.get('scanlock');
     if (!lock) {
       await env.APF_KV.put('scanlock', '1', { expirationTtl: 120 });
-      const p = scan(env).catch((e) => console.log('rescan failed', e.message));
-      if (wait) await p; else ctx.waitUntil(p);
+      ctx.waitUntil(scan(env).catch((e) => console.log('rescan failed', e.message)));
     }
   }
-  return index;
+  return meta;
 }
 
 export default {
@@ -156,6 +174,8 @@ export default {
         await env.APF_KV.put('owner', JSON.stringify({ refresh_token: t.refresh_token, driveId, connectedAt: new Date().toISOString() }));
         await env.APF_KV.put('access', JSON.stringify({ token: t.access_token, exp: Date.now() + t.expires_in * 1000 }), { expirationTtl: Math.max(60, t.expires_in) });
         await env.APF_KV.delete('index');
+        await env.APF_KV.delete('meta');
+        memo = { at: 0, scannedAt: '', byId: new Map() };
         let summary = '';
         try { const idx = await scan(env); summary = ` Found <b>${idx.photos.length}</b> photos in <b>${idx.folders}</b> folder(s).`; } catch (e) { summary = ` (First scan: ${String(e.message).replace(/[<>&]/g, '')})`; }
         return page(200, 'Photo folder connected ✔', `AI Photo Finder can now read <b>${env.FOLDER_PATH || 'VYBE-2026'}</b> (read-only).${summary} You can close this tab.<br><br>To revoke later: account.microsoft.com → Privacy → Apps and services.`);
@@ -165,26 +185,30 @@ export default {
       if (url.pathname === '/api/status' || url.pathname === '/api/photos') {
         const owner = await env.APF_KV.get('owner', 'json');
         if (!owner) return json(req, env, { connected: false, error: 'Photo folder not connected yet' }, url.pathname === '/api/photos' ? 503 : 200);
-        const index = await getIndex(env, ctx);
-        if (url.pathname === '/api/status') return json(req, env, { connected: true, folderName: index.folderName, photos: index.photos.length, folders: index.folders, scannedAt: index.scannedAt });
-        return json(req, env, index, 200, { 'Cache-Control': 'no-store' });
+        const meta = await getMeta(env, ctx);
+        if (url.pathname === '/api/status') return json(req, env, { connected: true, folderName: meta.folderName, photos: meta.count, folders: meta.folders, scannedAt: meta.scannedAt });
+        const raw = await env.APF_KV.get('index', 'text'); // served as-is: no parse, no re-stringify
+        return new Response(raw, { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...corsHeaders(req, env) } });
       }
       let m = url.pathname.match(/^\/api\/(thumb|file)\/([^/]+)$/);
       if (m) {
         const id = decodeURIComponent(m[2]);
-        const index = await env.APF_KV.get('index', 'json');
-        const p = index?.photos.find((x) => x.id === id);
+        const size = ['medium', 'large', 'c1600x1600'].includes(url.searchParams.get('size')) ? url.searchParams.get('size') : 'large';
+        const cache = caches.default;
+        const key = new Request(`${base}/__thumb/${encodeURIComponent(id)}/${size}`);
+        if (m[1] === 'thumb') {
+          // A cached preview was validated when it was first stored — serve it straight away.
+          const hit = await cache.match(key);
+          if (hit) return new Response(hit.body, { headers: { 'Content-Type': hit.headers.get('content-type') || 'image/jpeg', 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff', ...corsHeaders(req, env) } });
+        }
+        const p = await photoById(env, id);
         if (!p) return json(req, env, { error: 'Not found' }, 404); // only photos inside the configured folder
         if (m[1] === 'thumb') {
-          const size = ['medium', 'large', 'c1600x1600'].includes(url.searchParams.get('size')) ? url.searchParams.get('size') : 'large';
-          const cache = caches.default;
-          const key = new Request(`${base}/__thumb/${encodeURIComponent(id)}/${size}`);
-          const hit = await cache.match(key);
-          if (hit) { const r = new Response(hit.body, hit); Object.entries(corsHeaders(req, env)).forEach(([k, v]) => r.headers.set(k, v)); return r; }
           const up = await graph(env, `/me/drive/items/${p.id}/thumbnails/0/${size}/content`);
           if (!up.ok) return json(req, env, { error: 'Preview not available' }, up.status === 404 ? 404 : 502);
           const res = new Response(up.body, { headers: { 'Content-Type': up.headers.get('content-type') || 'image/jpeg', 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff', ...corsHeaders(req, env) } });
-          ctx.waitUntil(cache.put(key, res.clone()));
+          const store = res.clone();
+          ctx.waitUntil(cache.put(key, new Response(store.body, { headers: { 'Content-Type': store.headers.get('content-type') || 'image/jpeg', 'Cache-Control': 'public, max-age=86400' } })).catch(() => {}));
           return res;
         }
         const up = await graph(env, `/me/drive/items/${p.id}/content`);
