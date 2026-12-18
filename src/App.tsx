@@ -477,17 +477,12 @@ export default function App() {
                 <h1>Find every photo you're in.</h1>
                 <p>Add a selfie and we'll look through all {photos.length ? photos.length.toLocaleString() : ''} photos of <b>{folder?.name ?? 'VYBE 2026'}</b>, including group shots, and show only the ones with your face. Matching runs on your device.</p>
               </div>
-              <ol className="hero-rail" aria-label="Progress">
-                <li className={stepState(1)}><span className="rail-dot" />Photos{connected && photos.length ? <em>{photos.length.toLocaleString()}</em> : null}</li>
-                <li className={stepState(2)}><span className="rail-dot" />Your face{references.length ? <em>{references.length} photo{references.length > 1 ? 's' : ''}</em> : null}</li>
-                <li className={stepState(3)}><span className="rail-dot" />Search{searching ? <em>{progressPct}%</em> : searchDone ? <em>{confident} found</em> : null}</li>
-              </ol>
+              <ScanStage face={references[0]?.preview} scanning={searching} pct={progressPct} found={confident} done={searchDone} />
             </div>
           </section>
 
           <main className={`workspace ${searchDone && matches.length ? 'has-results' : ''}`}>
-            <aside className="setup-col">
-              <div className="stepper">
+            <div className="stepper">
                 {/* Step 1 */}
                 <section className={`step ${stepState(1)}`}>
                   <div className="step-mark">{connected ? '✓' : '1'}</div>
@@ -689,11 +684,10 @@ export default function App() {
                     </details>
                   </div>
                 </section>
-              </div>
-              <p className="privacy small">
+            </div>
+            <p className="privacy small">
                 🔒 Face matching runs in your browser. Your selfie and face data stay in this tab only and are deleted when you close it, or <button className="link" onClick={clearFaceData}>clear them now</button>.
               </p>
-            </aside>
 
             <section className="results-col" aria-label="Your photos">
               {references.length > 0 && (matches.length > 0 || searching) && (
@@ -838,6 +832,66 @@ export default function App() {
   );
 }
 
+/** A small group photo, drawn as simple silhouettes, with one person framed. Abstract on purpose. */
+function GroupSketch({ framed, tone }: { framed: number; tone: string }) {
+  const people = [18, 38, 58, 78];
+  return (
+    <svg viewBox="0 0 96 72" className="sketch" aria-hidden="true">
+      <rect width="96" height="72" fill={tone} />
+      {people.map((x, i) => (
+        <g key={i} opacity={i === framed ? 1 : 0.55}>
+          <circle cx={x} cy={i % 2 ? 30 : 27} r="7" fill="#dbe4f3" />
+          <path d={`M${x - 12} 72 Q${x - 12} ${i % 2 ? 42 : 39} ${x} ${i % 2 ? 41 : 38} Q${x + 12} ${i % 2 ? 42 : 39} ${x + 12} 72 Z`} fill="#dbe4f3" />
+        </g>
+      ))}
+      <g fill="none" stroke="#5eead4" strokeWidth="1.6" strokeLinecap="round">
+        {(() => { const x = people[framed], y = framed % 2 ? 30 : 27, r = 11, k = 4; return (
+          <path d={`M${x - r} ${y - r + k}V${y - r}H${x - r + k} M${x + r - k} ${y - r}H${x + r}V${y - r + k} M${x - r} ${y + r - k}V${y + r}H${x - r + k} M${x + r - k} ${y + r}H${x + r}V${y + r - k}`} />
+        ); })()}
+      </g>
+    </svg>
+  );
+}
+
+/** Hero centrepiece: a 3D stack of event photos being scanned, with the employee's own face on top. */
+function ScanStage({ face, scanning, pct, found, done }: { face?: string; scanning: boolean; pct: number; found: number; done: boolean }) {
+  return (
+    <div className={`stage ${scanning ? 'is-scanning' : ''}`} aria-hidden="true">
+      <div className="stage-3d">
+        <div className="card3d c3"><GroupSketch framed={2} tone="#1d3474" /></div>
+        <div className="card3d c2"><GroupSketch framed={0} tone="#213b82" /></div>
+        <div className="card3d c1">
+          {face ? <img src={face} alt="" /> : <span className="silhouette"><span /><span /></span>}
+          <Brackets />
+          <span className="beam" />
+        </div>
+        <div className="stage-floor" />
+      </div>
+      <div className="stage-caption">
+        {scanning ? <><b>{pct}%</b> scanned, <b>{found}</b> photo{found === 1 ? '' : 's'} with you so far</>
+          : done ? <><b>{found}</b> photo{found === 1 ? '' : 's'} with you</>
+          : face ? 'Ready to search for this face' : 'Your face goes here'}
+      </div>
+    </div>
+  );
+}
+
+/** Gentle 3D tilt that follows the pointer (mouse only; off for touch and reduced motion). */
+function useTilt<T extends HTMLElement>() {
+  const ref = useRef<T>(null);
+  const onPointerMove = (e: React.PointerEvent) => {
+    if (e.pointerType !== 'mouse' || !ref.current) return;
+    const r = ref.current.getBoundingClientRect();
+    const x = (e.clientX - r.left) / r.width - 0.5, y = (e.clientY - r.top) / r.height - 0.5;
+    ref.current.style.setProperty('--ry', `${(x * 10).toFixed(2)}deg`);
+    ref.current.style.setProperty('--rx', `${(-y * 8).toFixed(2)}deg`);
+    ref.current.style.setProperty('--gx', `${((x + 0.5) * 100).toFixed(0)}%`);
+    ref.current.style.setProperty('--gy', `${((y + 0.5) * 100).toFixed(0)}%`);
+  };
+  const onPointerLeave = () => { ref.current?.style.setProperty('--rx', '0deg'); ref.current?.style.setProperty('--ry', '0deg'); };
+  return { ref, onPointerMove, onPointerLeave };
+}
+
 /** The face-detection frame: four corner brackets. Used for the logo, selfies, face crops and empty states. */
 function Brackets() {
   return (
@@ -909,8 +963,9 @@ function Tile(props: ItemProps) {
   const { m, checked } = props;
   const { photo, best, band } = m;
   const { src, onError } = useThumb(photo, props.client);
+  const tilt = useTilt<HTMLDivElement>();
   return (
-    <div className={`tile ${checked ? 'selected' : ''}`}>
+    <div className={`tile ${checked ? 'selected' : ''}`} {...tilt}>
       <button className="tile-img" onClick={props.onOpen} aria-label={`Preview ${photo.name}`}>
         {src ? <img src={src} alt={photo.name} loading="lazy" onError={onError} /> : <div className="noimg">No preview</div>}
         {src && <span className="tile-face"><FaceCrop src={src} box={best.box} /></span>}
