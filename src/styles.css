@@ -223,3 +223,8 @@ h3 { font-size: 17px; }
 .sort-h.on .arrow { opacity: 1; }
 .list-head { position: sticky; top: 0; z-index: 1; }
 @media (max-width: 980px) { .row-thumb > img { width: 140px; height: 100px; } .facecrop { width: 64px; height: 64px; } }
+.moments { margin-top: 8px; background: var(--navy-900); padding: 18px clamp(12px, 3vw, 40px) 22px; }
+.moments-title { color: #fff; font-weight: 700; font-size: 15px; margin: 0 auto 12px; max-width: 1240px; }
+.moments-strip { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; max-width: 1240px; margin: 0 auto; }
+.moments-strip img { width: 100%; aspect-ratio: 3 / 2; object-fit: cover; border-radius: 6px; display: block; }
+@media (max-width: 700px) { .moments-strip { grid-template-columns: repeat(3, 1fr); } }
