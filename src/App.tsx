@@ -871,7 +871,7 @@ function MomentsStrip({ photos, title }: { photos: PhotoItem[]; title: string })
       <div className="moments-title">📸 {title} moments</div>
       <div className="moments-strip">
         {pick.map((p) => (
-          <img key={p.id} src={p.thumbSmall?.url ?? ''} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+          <img key={p.id} src={p.thumbLarge?.url ?? p.thumbSmall?.url ?? ''} alt="" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
         ))}
       </div>
     </footer>
