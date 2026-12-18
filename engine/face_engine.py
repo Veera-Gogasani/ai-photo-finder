@@ -52,7 +52,7 @@ class Face:
 def _download(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    print(f"Downloading {dest.name} …", flush=True)
+    print(f"Downloading {dest.name} ...", flush=True)
     urllib.request.urlretrieve(url, tmp)
     tmp.replace(dest)
 
@@ -94,7 +94,7 @@ class FaceEngine:
     @staticmethod
     def _normalisation(path: str) -> tuple[float, float]:
         """ArcFace exports either expect raw 0..255 pixels (normalisation built into the model,
-        as in MXNet-converted models such as AuraFace's glintr100) or (x − 127.5) / 127.5.
+        as in some MXNet-converted models) or (x − 127.5) / 127.5 (AuraFace glintr100, buffalo_l).
         Detected the way InsightFace does it: Sub and Mul nodes at the very start of the graph."""
         forced = os.environ.get("REC_NORMALISE")
         if forced == "raw":
@@ -109,9 +109,8 @@ class FaceEngine:
             mul = any(n.startswith(("Mul", "_mul")) for n in names)
             return (0.0, 1.0) if (sub and mul) else (127.5, 127.5)
         except Exception:
-            # No onnx package: known model families.
-            low = Path(path).name.lower()
-            return (0.0, 1.0) if ("glintr100" in low or "auraface" in low) else (127.5, 127.5)
+            # No onnx package: standard ArcFace exports (AuraFace glintr100, buffalo_l) take scaled input.
+            return 127.5, 127.5
 
     def _detector(self, w: int, h: int):
         det = getattr(self._local, "det", None)
@@ -179,8 +178,9 @@ class FaceEngine:
         x = (np.stack(batch).astype(np.float32) - self.mean) / self.std
         x = np.transpose(x, (0, 3, 1, 2))
         feats = []
-        for i in range(0, len(x), 32):
-            chunk = np.ascontiguousarray(x[i : i + 32])
+        step = 32 if self.rec is not None else 8  # OpenCV's runner uses far more memory per batch
+        for i in range(0, len(x), step):
+            chunk = np.ascontiguousarray(x[i : i + step])
             if self.rec is not None:
                 feats.append(self.rec.run(None, {self.rec_input: chunk})[0])
             else:

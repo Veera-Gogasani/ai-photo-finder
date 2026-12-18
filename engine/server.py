@@ -36,12 +36,56 @@ PHOTO_API = os.environ.get("PHOTO_API_URL", "https://ai-photo-finder-api.gogasan
 PORT = int(os.environ.get("PORT", "8765"))
 ALLOWED_ORIGINS = os.environ.get("ALLOWED_ORIGINS", "https://veera-gogasani.github.io,http://localhost:5173,http://127.0.0.1:5175").split(",")
 RESCAN_SECONDS = int(os.environ.get("RESCAN_SECONDS", "1200"))
-WORKERS = int(os.environ.get("INDEX_WORKERS", "2"))
+WORKERS = int(os.environ.get("INDEX_WORKERS", "0"))  # 0 = automatic
 
 # Cosine-similarity bands for ArcFace-style 512-D codes (different people sit near 0).
 STRONG, LIKELY, REVIEW = 0.45, 0.33, 0.25
 
 DATA.mkdir(parents=True, exist_ok=True)
+
+
+class _Tee:
+    """Copies everything printed to the window into data/engine.log, so problems can be diagnosed."""
+
+    def __init__(self, stream, path: Path) -> None:
+        self.stream, self.file = stream, open(path, "a", encoding="utf-8", buffering=1)
+
+    def write(self, s: str) -> int:
+        try:
+            self.stream.write(s)
+        except Exception:
+            pass
+        self.file.write(s)
+        return len(s)
+
+    def flush(self) -> None:
+        try:
+            self.stream.flush()
+        except Exception:
+            pass
+        self.file.flush()
+
+    def fileno(self) -> int:
+        return self.stream.fileno()
+
+    def isatty(self) -> bool:
+        try:
+            return self.stream.isatty()
+        except Exception:
+            return False
+
+    def __getattr__(self, name):  # encoding, errors, etc. come from the real stream
+        return getattr(self.stream, name)
+
+
+if __name__ == "__main__":
+    import faulthandler
+
+    sys.stdout = _Tee(sys.stdout, DATA / "engine.log")
+    sys.stderr = _Tee(sys.stderr, DATA / "engine.log")
+    faulthandler.enable(open(DATA / "crash.log", "a", encoding="utf-8"), all_threads=True)
+    print(f"\n=== start {time.strftime('%Y-%m-%d %H:%M:%S')}  python {sys.version.split()[0]} ===", flush=True)
+
 engine = FaceEngine()
 state_lock = threading.Lock()
 state = {"indexing": False, "done": 0, "total": 0, "failed": 0, "last_scan": None, "error": None, "public_url": None}
@@ -114,8 +158,10 @@ def scan_photos() -> None:
                     state["done"] += 1
                     if state["done"] % 25 == 0:
                         index.save()
+                        print(f"Indexed {state['done']} of {state['total']} photos", flush=True)
 
-            with ThreadPoolExecutor(WORKERS) as pool:
+            workers = WORKERS or (2 if engine.runner == "onnxruntime" else 1)
+            with ThreadPoolExecutor(workers) as pool:
                 list(pool.map(work, todo))
             index.save()
     except Exception as e:
@@ -208,7 +254,7 @@ async def match(
 def register(url: str) -> None:
     keyfile = HERE / "engine.key"
     if not keyfile.exists():
-        print("No engine.key — the web app won't find this server automatically.", flush=True)
+        print("No engine.key - the web app won't find this server automatically.", flush=True)
         return
     try:
         r = httpx.post(f"{PHOTO_API}/api/engine", json={"url": url}, headers={"X-Engine-Key": keyfile.read_text().strip()}, timeout=20)
@@ -220,7 +266,7 @@ def register(url: str) -> None:
 def start_tunnel() -> None:
     exe = shutil.which("cloudflared") or str(HERE / ("cloudflared.exe" if os.name == "nt" else "cloudflared"))
     if not Path(exe).exists():
-        print("cloudflared not found — the server works on this computer only.", flush=True)
+        print("cloudflared not found - the server works on this computer only.", flush=True)
         return
     while True:
         proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORT}"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -240,5 +286,13 @@ if __name__ == "__main__":
     threading.Thread(target=rescan_loop, daemon=True).start()
     if "--no-tunnel" not in sys.argv:
         threading.Thread(target=start_tunnel, daemon=True).start()
-    print(f"AI Photo Finder engine on http://127.0.0.1:{PORT}  (model: {engine.model_name})", flush=True)
-    uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
+    print(f"AI Photo Finder engine on http://127.0.0.1:{PORT}  (model: {engine.model_name}, runner: {engine.runner})", flush=True)
+    try:
+        uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
+    except BaseException as e:
+        import traceback
+
+        traceback.print_exc()
+        print("Engine stopped:", repr(e), flush=True)
+        raise
+    print("Web server stopped.", flush=True)
