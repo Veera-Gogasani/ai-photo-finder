@@ -38,7 +38,9 @@ async function imageForAnalysis(client: GraphClient | null, p: PhotoItem, q: Qua
   }
   if (p.apiBase) {
     const id = encodeURIComponent(p.id);
-    const sizes = q === 'quick' ? ['large', 'c1600x1600'] : ['c1600x1600', 'large'];
+    // Both passes use the 1600 px preview: detection cost is the same (the detector works at
+    // 512 px), but faces in group photos keep 2× the pixels, which makes recognition far more accurate.
+    const sizes = ['c1600x1600', 'large'];
     for (const s of sizes) {
       try { return await fetchBlob(`${p.apiBase}/api/thumb/${id}?size=${s}`, signal); } catch (e) { if ((e as Error).name === 'AbortError') throw e; }
     }
@@ -109,14 +111,20 @@ async function pipeline(
 export interface SearchOptions {
   thorough?: boolean; // run the group-photo close-up pass
   onPhase?: (phase: 'quick' | 'refine', total: number) => void;
+  /**
+   * Orders the close-up pass. Return null to skip a photo (e.g. already a confident match), or a
+   * number — lower runs first (near-misses first, so extra matches appear early).
+   */
+  rankRefine?: (faces: FaceObs[]) => number | null;
 }
 
 /**
  * Two-phase search, built for folders with thousands of photos:
- *   1. Quick scan of every photo at ~1024 px (one detector pass, previews downloaded 8 ahead).
+ *   1. Quick scan of every photo (one detector pass on the 1600 px preview, 8 downloaded ahead).
  *      Results appear while it runs.
- *   2. Close-up pass only for photos that need it — group shots, small faces, or no face found —
- *      at up to 2400 px with overlapping tiles. Everything else is already done.
+ *   2. Close-up pass (overlapping tiles) only for photos that can still change the answer:
+ *      crowds, small faces or no face found — skipping photos that are already confident
+ *      matches, and doing near-misses first.
  */
 export async function runFaceSearch(
   client: GraphClient | null,
@@ -125,27 +133,33 @@ export async function runFaceSearch(
   signal?: AbortSignal,
   opts: SearchOptions = {},
 ): Promise<void> {
-  const { thorough = true, onPhase } = opts;
-  const needDetail: PhotoItem[] = [];
+  const { thorough = true, onPhase, rankRefine } = opts;
+  const needDetail: { p: PhotoItem; faces: FaceObs[] }[] = [];
   onPhase?.('quick', photos.length);
   await pipeline(
     photos,
     (p) => imageForAnalysis(client, p, 'quick', signal),
     async (p, blob) => {
-      const canvas = await blobToCanvas(blob, 1024);
+      const canvas = await blobToCanvas(blob, 1600);
       const faces = await analysePhoto(canvas, false);
       canvas.width = canvas.height = 0;
       onResult({ photo: p, faces }, 'quick');
-      if (thorough && needsCloseUp(faces)) needDetail.push(p);
+      if (thorough && needsCloseUp(faces)) needDetail.push({ p, faces });
     },
     (p, e) => onResult({ photo: p, faces: [], error: e.message }, 'quick'),
     8,
     signal,
   );
   if (!thorough || !needDetail.length) return;
-  onPhase?.('refine', needDetail.length);
+  const order = needDetail
+    .map((d) => ({ p: d.p, rank: rankRefine ? rankRefine(d.faces) : 0 }))
+    .filter((d): d is { p: PhotoItem; rank: number } => d.rank !== null)
+    .sort((a, b) => a.rank - b.rank)
+    .map((d) => d.p);
+  if (!order.length) return;
+  onPhase?.('refine', order.length);
   await pipeline(
-    needDetail,
+    order,
     (p) => imageForAnalysis(client, p, 'detail', signal),
     async (p, blob) => {
       const canvas = await blobToCanvas(blob, 2400);

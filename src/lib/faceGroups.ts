@@ -21,12 +21,13 @@
  *
  * Pure functions (no browser APIs) so they are unit-tested.
  */
-import { euclidean, scoreFace, type Sensitivity } from './matching';
+import { euclidean, faceScore, type Sensitivity } from './matching';
 
 export interface GroupFace {
   photoId: string;
   index: number; // face index inside the photo
   descriptor: ArrayLike<number>;
+  alt?: ArrayLike<number>; // straightened view of a tilted face
   clothing?: ArrayLike<number>; // normalised colour histogram of the upper body, if visible
 }
 
@@ -82,7 +83,7 @@ export function matchWithFaceGroup(faces: GroupFace[], o: GroupOptions): Map<str
   };
 
   // Score everything against the references once.
-  const refDist = faces.map((f) => scoreFace(f.descriptor, o.refs, negatives));
+  const refDist = faces.map((f) => faceScore(f, o.refs, negatives));
 
   // 1. Core group.
   const members: ArrayLike<number>[] = [];

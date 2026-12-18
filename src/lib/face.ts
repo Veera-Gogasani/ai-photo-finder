@@ -126,6 +126,12 @@ export async function extractReference(canvas: HTMLCanvasElement): Promise<Refer
   if (yaw > 0.35) tips.push('Turn your face straight to the camera.');
   if (Math.min(box.width, box.height) < 110) tips.push('Move closer — your face is small in the photo.');
   if (results.length > 1) tips.push('Use a photo with only you in it.');
+  // A straightened copy too, if the head is tilted (matches straightened event faces).
+  const extraUp: Float32Array[] = [];
+  try {
+    const roll = rollOf(main.landmarks);
+    if (Math.abs(roll) > 12) { const u = await uprightDescriptor(canvas, main.detection.box, roll); if (u) extraUp.push(u); }
+  } catch { /* optional */ }
   // Test-time augmentation: the mirror image of the face gives a second, slightly different
   // descriptor. Webcam/phone selfies are often mirrored, event photos never are.
   const extra: Float32Array[] = [];
@@ -140,7 +146,7 @@ export async function extractReference(canvas: HTMLCanvasElement): Promise<Refer
   } catch { /* optional */ }
   return {
     descriptor: main.descriptor,
-    extra,
+    extra: [...extra, ...extraUp],
     faceCount: results.length,
     preview: c.toDataURL('image/jpeg', 0.85),
     quality: { level: tips.length ? 'fair' : 'good', tips },
@@ -153,9 +159,11 @@ export interface FaceObs {
   score: number;
   /** Colour histogram of the clothing just below the face (for the outfit cue), if visible. */
   clothing?: Float32Array;
+  /** Second descriptor of the same face straightened upright (tilted heads only). Matching uses the closer one. */
+  alt?: Float32Array;
 }
 
-type Det = { descriptor: Float32Array; x: number; y: number; w: number; h: number; score: number; tile: boolean };
+type Det = { descriptor: Float32Array; alt?: Float32Array; x: number; y: number; w: number; h: number; score: number; tile: boolean };
 
 /** Head tilt (roll) in degrees, from the eye centres. */
 function rollOf(lm: faceapi.FaceLandmarks68): number {
@@ -165,24 +173,27 @@ function rollOf(lm: faceapi.FaceLandmarks68): number {
 }
 
 /**
- * Face alignment for tilted heads (very common in group photos): rotate the face upright and
+ * Face alignment for tilted heads (very common in group photos): rotate the face chip upright and
  * describe it again. Recognition models are trained on upright faces, so this gives a cleaner
- * descriptor — the same step FaceNet/ArcFace pipelines do before embedding.
+ * descriptor — the same step FaceNet/ArcFace pipelines do before embedding. No second detection
+ * is run: the chip is cut straight from the landmark-aligned box, so it costs one small network pass.
  */
 async function uprightDescriptor(src: HTMLCanvasElement, b: { x: number; y: number; width: number; height: number }, roll: number) {
-  const side = Math.max(b.width, b.height) * 2.2;
-  const cx = b.x + b.width / 2, cy = b.y + b.height / 2;
-  const out = Math.min(320, Math.max(160, Math.round(side)));
-  const c = document.createElement('canvas');
-  c.width = c.height = out;
-  const ctx = c.getContext('2d')!;
-  ctx.translate(out / 2, out / 2);
+  // 1. Cut the detection box, rotated upright (same crop the landmark model normally sees).
+  const w = Math.round(b.width), h = Math.round(b.height);
+  const chip = document.createElement('canvas');
+  chip.width = w; chip.height = h;
+  const ctx = chip.getContext('2d')!;
+  ctx.translate(w / 2, h / 2);
   ctx.rotate((-roll * Math.PI) / 180);
-  const k = out / side;
-  ctx.drawImage(src, cx - side / 2, cy - side / 2, side, side, -out / 2, -out / 2, side * k, side * k);
-  const r = await faceapi.detectSingleFace(c, detectorOptions(0.3)).withFaceLandmarks().withFaceDescriptor();
-  c.width = c.height = 0;
-  return r?.descriptor;
+  ctx.drawImage(src, -(b.x + b.width / 2), -(b.y + b.height / 2));
+  // 2. Re-find the landmarks on the upright face and cut the face exactly as face-api does.
+  const lm = (await faceapi.detectFaceLandmarks(chip)) as faceapi.FaceLandmarks68;
+  const [face] = await faceapi.extractFaces(chip, [lm.align()]);
+  const d = await faceapi.computeFaceDescriptor(face);
+  chip.width = chip.height = 0;
+  face.width = face.height = 0;
+  return (Array.isArray(d) ? d[0] : d) as Float32Array | undefined;
 }
 
 /**
@@ -241,12 +252,12 @@ export async function analysePhoto(canvas: HTMLCanvasElement, thorough = true): 
   const add = async (res: Awaited<ReturnType<typeof detectOn>>, src: HTMLCanvasElement, ox: number, oy: number, tile: boolean) => {
     for (const r of res) {
       const b = r.detection.box;
-      let descriptor = r.descriptor;
+      let alt: Float32Array | undefined;
       const roll = rollOf(r.landmarks);
       if (Math.abs(roll) > 12 && Math.min(b.width, b.height) >= 36) {
-        try { descriptor = (await uprightDescriptor(src, b, roll)) ?? descriptor; } catch { /* keep original */ }
+        try { alt = await uprightDescriptor(src, r.detection.box, roll); } catch { /* optional */ }
       }
-      dets.push({ descriptor, x: b.x + ox, y: b.y + oy, w: b.width, h: b.height, score: r.detection.score, tile });
+      dets.push({ descriptor: r.descriptor, alt, x: b.x + ox, y: b.y + oy, w: b.width, h: b.height, score: r.detection.score, tile });
     }
   };
   await add(await detectOn(canvas, 0.3), canvas, 0, 0, false);
@@ -275,5 +286,5 @@ export async function analysePhoto(canvas: HTMLCanvasElement, thorough = true): 
     kept.push(d);
   }
   await new Promise((r) => setTimeout(r, 0));
-  return kept.map((d) => ({ descriptor: d.descriptor, score: d.score, clothing: clothingHistogram(canvas, d), box: { x: d.x / W, y: d.y / H, width: d.w / W, height: d.h / H } }));
+  return kept.map((d) => ({ descriptor: d.descriptor, alt: d.alt, score: d.score, clothing: clothingHistogram(canvas, d), box: { x: d.x / W, y: d.y / H, width: d.w / W, height: d.h / H } }));
 }

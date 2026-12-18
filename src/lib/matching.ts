@@ -63,6 +63,12 @@ export function bestHit(hits: FaceHit[]): FaceHit | null {
  * angles, glasses, lighting). If the face is clearly closer to a rejected face than to any
  * reference, it is treated as someone else — this is how desktop tools learn from corrections.
  */
+/** Scores a detected face using its best view (original or straightened). */
+export function faceScore(f: { descriptor: ArrayLike<number>; alt?: ArrayLike<number> }, refs: ArrayLike<number>[], negatives: ArrayLike<number>[] = []): number {
+  const a = scoreFace(f.descriptor, refs, negatives);
+  return f.alt ? Math.min(a, scoreFace(f.alt, refs, negatives)) : a;
+}
+
 export function scoreFace(desc: ArrayLike<number>, refs: ArrayLike<number>[], negatives: ArrayLike<number>[] = []): number {
   if (!refs.length) return Infinity;
   let best = Infinity;
@@ -73,4 +79,26 @@ export function scoreFace(desc: ArrayLike<number>, refs: ArrayLike<number>[], ne
     if (neg + 0.02 < best) return Infinity;
   }
   return best;
+}
+
+/**
+ * Adaptive thresholds (cohort score normalisation, as used in face and speaker verification).
+ *
+ * A selfie and event photos differ in camera, light and angle, so even true matches can sit a
+ * little above the fixed thresholds. But at an event with hundreds of people, the distances from
+ * your reference to everyone else's faces form a broad crowd; your own faces are clear outliers
+ * on the low side. Using a robust centre (median) and spread (MAD) of that crowd, a face that is
+ * many spreads closer than the crowd is promoted — by at most one band, never beyond "review".
+ */
+export function adaptiveSensitivity(distances: number[], s: Sensitivity, minFaces = 150): Sensitivity {
+  const d = distances.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
+  if (d.length < minFaces) return s;
+  const med = d[Math.floor(d.length / 2)];
+  const dev = d.map((x) => Math.abs(x - med)).sort((a, b) => a - b);
+  const sigma = 1.4826 * dev[Math.floor(dev.length / 2)];
+  if (!(sigma > 0.015)) return s;
+  const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+  const strong = clamp(med - 4.5 * sigma, s.strong, s.likely);
+  const likely = clamp(med - 3.6 * sigma, s.likely, s.review);
+  return { strong, likely, review: Math.max(s.review, likely + 0.03) };
 }

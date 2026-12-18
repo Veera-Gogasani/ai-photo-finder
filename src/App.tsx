@@ -4,7 +4,7 @@ import { loadConfig, missingConfig, type AppConfig } from './lib/config';
 import * as auth from './lib/auth';
 import { GraphClient, GraphError, crawlPhotos, resolveFolder, refreshThumb, type CrawlProgress, type FolderRef, type PhotoItem } from './lib/graph';
 import { extractReference, blobToCanvas, loadFaceModels, type ReferenceFace, type FaceObs } from './lib/face';
-import { classify, scoreFace, similarityPercent, SENSITIVITY_PRESETS, type FaceHit, type MatchBand } from './lib/matching';
+import { adaptiveSensitivity, classify, faceScore, similarityPercent, SENSITIVITY_PRESETS, type FaceHit, type MatchBand } from './lib/matching';
 import { matchWithFaceGroup, type MatchSource } from './lib/faceGroups';
 import { runFaceSearch } from './lib/search';
 import { downloadOne, downloadZip } from './lib/download';
@@ -63,7 +63,12 @@ export default function App() {
   const [searchDone, setSearchDone] = useState(false);
   const [phaseInfo, setPhaseInfo] = useState<{ phase: 'quick' | 'refine'; total: number; done: number } | null>(null);
   const [startedAt, setStartedAt] = useState(0);
+  const [tookSecs, setTookSecs] = useState(0);
+  const phaseClock = useRef({ start: 0, base: 0 }); // when the current phase began, and items done before it
+  const matchRefs = useRef<{ refs: Float32Array[]; negs: Float32Array[]; strong: number }>({ refs: [], negs: [], strong: 0.42 });
+  const [, setTick] = useState(0); // re-render once a second while scanning so speed / time left stay live
   const [results, setResults] = useState<Map<string, Result>>(new Map());
+  const [adaptive, setAdaptive] = useState<boolean>(() => { try { return localStorage.getItem('apf.adaptive') !== '0'; } catch { return true; } });
   const [smartGroup, setSmartGroup] = useState<boolean>(() => { try { return localStorage.getItem('apf.smart') !== '0'; } catch { return true; } });
   const [processed, setProcessed] = useState(0);
   const [preset, setPreset] = useState<Preset>('balanced');
@@ -259,7 +264,8 @@ export default function App() {
     abortRef.current = ac;
     setSearching(true);
     setSearchDone(false);
-    setStartedAt(Date.now());
+    const startedAtLocal = Date.now();
+    setStartedAt(startedAtLocal);
     if (rescan) {
       setResults(new Map());
       setSelected(new Set());
@@ -277,11 +283,23 @@ export default function App() {
         setResults((prev) => {
           return new Map(prev).set(r.photo.id, { faces: r.faces, error: r.error });
         });
-      }, ac.signal, { thorough, onPhase: (phase, total) => setPhaseInfo({ phase, total, done: 0 }) });
+      }, ac.signal, {
+        thorough,
+        onPhase: (phase, total) => { phaseClock.current = { start: Date.now(), base: 0 }; setPhaseInfo({ phase, total, done: 0 }); },
+        // Close-ups: skip photos that already have a confident match, do near-misses first.
+        rankRefine: (faces) => {
+          const { refs, negs, strong } = matchRefs.current;
+          let best = Infinity;
+          for (const f of faces) if (f.score >= 0.5) best = Math.min(best, faceScore(f, refs, negs));
+          if (best <= strong) return null;
+          return Number.isFinite(best) ? best : 2;
+        },
+      });
       setSearchDone(true);
     } catch (e) {
       if ((e as Error).name !== 'AbortError') setToast((e as Error).message);
     } finally {
+      setTookSecs(Math.round((Date.now() - startedAtLocal) / 1000));
       setSearching(false);
       setPhaseInfo(null);
     }
@@ -299,7 +317,7 @@ export default function App() {
   const matches = useMemo(() => {
     const list: Match[] = [];
     if (!refDescs.length) return list;
-    const faces: { photoId: string; index: number; descriptor: Float32Array; clothing?: Float32Array }[] = [];
+    const faces: { photoId: string; index: number; descriptor: Float32Array; alt?: Float32Array; clothing?: Float32Array }[] = [];
     const confIdx = new Map<string, number>();
     deferredResults.forEach((r, id) => {
       const conf = confirmed.get(id);
@@ -307,23 +325,31 @@ export default function App() {
         const isConf = !!conf && f.descriptor === conf;
         // Weak detections are usually patterns, decorations or blurred background — not faces.
         if (!isConf && (f.score < 0.5 || Math.min(f.box.width, f.box.height) <= 0)) return;
-        faces.push({ photoId: id, index: i, descriptor: f.descriptor, clothing: f.clothing });
+        faces.push({ photoId: id, index: i, descriptor: f.descriptor, alt: f.alt, clothing: f.clothing });
         if (conf && f.descriptor === conf) confIdx.set(id, i);
       });
     });
+    // Adaptive thresholds from how far everyone else's faces are from you (needs ~150+ faces).
+    const live = adaptive ? adaptiveSensitivity(faces.map((f) => faceScore(f, refDescs)), sens) : sens;
     const found = smartGroup
-      ? matchWithFaceGroup(faces, { sens, refs: refDescs, negatives: negDescs, confirmed: confIdx })
-      : matchWithFaceGroup(faces, { sens, refs: refDescs, negatives: negDescs, confirmed: confIdx, rounds: 0, outfit: false });
+      ? matchWithFaceGroup(faces, { sens: live, refs: refDescs, negatives: negDescs, confirmed: confIdx })
+      : matchWithFaceGroup(faces, { sens: live, refs: refDescs, negatives: negDescs, confirmed: confIdx, rounds: 0, outfit: false });
     found.forEach((m, id) => {
       const photo = photoById.get(id);
       const r = deferredResults.get(id);
       if (!photo || !r || !Number.isFinite(m.distance)) return;
-      const band = m.via === 'confirmed' ? 'strong' : classify(m.distance, sens);
+      const band = m.via === 'confirmed' ? 'strong' : classify(m.distance, live);
       if (band === 'none') return;
       list.push({ photo, best: { distance: m.distance, box: r.faces[m.index].box }, band, faceCount: r.faces.length, confirmed: m.via === 'confirmed', via: m.via });
     });
     return list.sort((a, b) => a.best.distance - b.best.distance);
-  }, [deferredResults, sens, photoById, refDescs, negDescs, confirmed, smartGroup]);
+  }, [deferredResults, sens, photoById, refDescs, negDescs, confirmed, smartGroup, adaptive]);
+  matchRefs.current = { refs: refDescs, negs: negDescs, strong: sens.strong };
+  useEffect(() => {
+    if (!searching) return;
+    const t = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, [searching]);
 
   // "Me" / "Not me": the closest face in that photo becomes a positive or negative example.
   const bestFaceOf = (id: string): FaceObs | null => {
@@ -331,7 +357,7 @@ export default function App() {
     if (!r?.faces.length) return null;
     const m = matches.find((x) => x.photo.id === id);
     if (m) { const f = r.faces.find((x) => x.box === m.best.box); if (f) return f; }
-    return r.faces.reduce((a, b) => (scoreFace(b.descriptor, refDescs, negDescs) < scoreFace(a.descriptor, refDescs, negDescs) ? b : a));
+    return r.faces.reduce((a, b) => (faceScore(b, refDescs, negDescs) < faceScore(a, refDescs, negDescs) ? b : a));
   };
   const markMe = (id: string) => {
     const f = bestFaceOf(id);
@@ -423,14 +449,17 @@ export default function App() {
   const connected = phase === 'connected';
   const progressPct = photos.length ? Math.round((processed / photos.length) * 100) : 0;
   const refinePct = phaseInfo?.phase === 'refine' && phaseInfo.total ? Math.round((phaseInfo.done / phaseInfo.total) * 100) : 0;
-  const eta = (() => {
-    if (!searching || !phaseInfo || phaseInfo.done < 5) return '';
-    const elapsed = (Date.now() - startedAt) / 1000;
-    const remaining = phaseInfo.phase === 'quick' ? photos.length - processed : phaseInfo.total - phaseInfo.done;
-    const perItem = elapsed / Math.max(1, phaseInfo.phase === 'quick' ? phaseInfo.done : phaseInfo.done + photos.length);
-    const secs = Math.round(remaining * perItem);
-    return secs > 90 ? ` · about ${Math.round(secs / 60)} min left` : secs > 0 ? ` · about ${secs}s left` : '';
+  // Live speed and time left for the current phase.
+  const rate = (() => {
+    if (!searching || !phaseInfo || phaseInfo.done < 3 || !phaseClock.current.start) return 0;
+    return phaseInfo.done / Math.max(1, (Date.now() - phaseClock.current.start) / 60000); // photos per minute
   })();
+  const secsLeft = (() => {
+    if (!rate || !phaseInfo) return 0;
+    const remaining = phaseInfo.phase === 'quick' ? photos.length - processed : phaseInfo.total - phaseInfo.done;
+    return Math.round((remaining / rate) * 60);
+  })();
+  const eta = secsLeft > 90 ? ` · about ${Math.round(secsLeft / 60)} min left` : secsLeft > 0 ? ` · about ${secsLeft}s left` : '';
 
   const stepState = (n: 1 | 2 | 3) => {
     const done = n === 1 ? connected : n === 2 ? !!reference : searchDone;
@@ -457,6 +486,12 @@ export default function App() {
           </div>
         )}
       </header>
+      {searching && (
+        <div className="topline" role="progressbar" aria-label="Search progress" aria-valuemin={0} aria-valuemax={100}
+          aria-valuenow={phaseInfo?.phase === 'refine' ? refinePct : progressPct}>
+          <span style={{ width: `${phaseInfo?.phase === 'refine' ? refinePct : progressPct}%` }} />
+        </div>
+      )}
 
       {phase === 'setup' && cfg && (
         <main className="container">
@@ -651,18 +686,21 @@ export default function App() {
                     )}
                     {indexing && reference && <p className="muted small">Waiting for the folder index to finish…</p>}
                     {(searching || searchDone) && (
-                      <div className="progress">
-                        <div className="progress-line"><span>Quick scan</span><b>{processed.toLocaleString()} / {photos.length.toLocaleString()}</b></div>
-                        <div className="bar"><span style={{ width: `${progressPct}%` }} /></div>
-                        {phaseInfo?.phase === 'refine' && (
-                          <>
-                            <div className="progress-line"><span>Group-photo close-ups</span><b>{phaseInfo.done} / {phaseInfo.total}</b></div>
-                            <div className="bar"><span style={{ width: `${refinePct}%` }} /></div>
-                          </>
-                        )}
-                        {searching && <p className="muted small">{eta ? `${eta.replace(' · ', '')}. ` : ''}Matches appear on the right as they're found.</p>}
-                        {searchDone && !searching && <button className="link small" onClick={() => startSearch(true)}>Re-scan all photos</button>}
-                      </div>
+                      <ScanProgress
+                        searching={searching}
+                        done={searchDone}
+                        phase={phaseInfo?.phase ?? null}
+                        scanned={processed}
+                        total={photos.length}
+                        refineDone={phaseInfo?.phase === 'refine' ? phaseInfo.done : 0}
+                        refineTotal={phaseInfo?.phase === 'refine' ? phaseInfo.total : 0}
+                        rate={rate}
+                        secsLeft={secsLeft}
+                        found={confident}
+                        faces={facesDetected}
+                        took={tookSecs}
+                        onRescan={() => startSearch(true)}
+                      />
                     )}
                     <details className="options">
                       <summary>Search options</summary>
@@ -673,6 +711,10 @@ export default function App() {
                       <label className="toggle-row small">
                         <input type="checkbox" checked={smartGroup} onChange={(e) => { setSmartGroup(e.target.checked); try { localStorage.setItem('apf.smart', e.target.checked ? '1' : '0'); } catch { /* ignore */ } }} />
                         <span><b>Smart grouping</b>: like Google Photos, also include faces that closely match several of your confident matches</span>
+                      </label>
+                      <label className="toggle-row small">
+                        <input type="checkbox" checked={adaptive} onChange={(e) => { setAdaptive(e.target.checked); try { localStorage.setItem('apf.adaptive', e.target.checked ? '1' : '0'); } catch { /* ignore */ } }} />
+                        <span><b>Adaptive matching</b>: compare each face with the whole crowd, so your photos stand out even when your selfie's lighting differs from the event photos</span>
                       </label>
                       <label className="toggle-row small">Sensitivity
                         <select value={preset} onChange={(e) => setPreset(e.target.value as Preset)}>
@@ -828,6 +870,59 @@ export default function App() {
           onToggle={() => toggle(preview.id)} onDownload={() => doOne(preview)} onClose={() => setPreview(null)} client={clientRef.current} />
       )}
       {toast && <div className="toast" role="status">{toast}</div>}
+    </div>
+  );
+}
+
+function fmtTime(secs: number) {
+  if (secs <= 0) return '–';
+  if (secs < 90) return `${secs}s`;
+  const m = Math.round(secs / 60);
+  return m < 90 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
+/** Search progress: big percentage, two-stage bar, and live speed / time left / found. */
+function ScanProgress(p: { searching: boolean; done: boolean; phase: 'quick' | 'refine' | null; scanned: number; total: number; refineDone: number; refineTotal: number;
+  rate: number; secsLeft: number; found: number; faces: number; took: number; onRescan: () => void }) {
+  const quickPct = p.total ? Math.round((p.scanned / p.total) * 100) : 0;
+  const refinePct = p.refineTotal ? Math.round((p.refineDone / p.refineTotal) * 100) : 0;
+  const inRefine = p.phase === 'refine';
+  const headline = p.done && !p.searching ? 100 : inRefine ? refinePct : quickPct;
+  const label = !p.searching ? (p.done ? 'Search complete' : 'Search stopped')
+    : inRefine ? 'Taking a closer look at group photos' : 'Scanning photos for your face';
+  return (
+    <div className={`scan ${p.searching ? 'running' : ''}`}>
+      <div className="scan-top">
+        <div className="scan-pct">{headline}<small>%</small></div>
+        <div className="scan-label">
+          <b>{label}</b>
+          <span>{inRefine ? `${p.refineDone.toLocaleString()} of ${p.refineTotal.toLocaleString()} group photos` : `${p.scanned.toLocaleString()} of ${p.total.toLocaleString()} photos`}</span>
+        </div>
+      </div>
+      <div className="scan-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={quickPct} aria-label="Quick scan">
+        <span className="scan-fill" style={{ width: `${quickPct}%` }} />
+      </div>
+      <div className="scan-stages">
+        <span className={`stage-pill ${quickPct === 100 ? 'ok' : p.searching && !inRefine ? 'now' : ''}`}>1 Quick scan</span>
+        <span className="stage-line"><span style={{ width: `${inRefine || p.done ? refinePct || (p.done ? 100 : 0) : 0}%` }} /></span>
+        <span className={`stage-pill ${p.done ? 'ok' : inRefine ? 'now' : ''}`}>2 Group close-ups</span>
+      </div>
+      <div className="scan-stats">
+        {p.searching ? (
+          <>
+            <div><b>{p.rate ? Math.round(p.rate) : '–'}</b><span>photos / min</span></div>
+            <div><b>{fmtTime(p.secsLeft)}</b><span>time left</span></div>
+          </>
+        ) : (
+          <>
+            <div><b>{p.faces.toLocaleString()}</b><span>faces checked</span></div>
+            <div><b>{fmtTime(p.took)}</b><span>time taken</span></div>
+          </>
+        )}
+        <div className="found"><b>{p.found.toLocaleString()}</b><span>photos with you</span></div>
+      </div>
+      {p.searching && <p className="scan-note">Matches appear in the results below while the search runs.</p>}
+      {p.done && !p.searching && <button className="link small" onClick={p.onRescan}>Re-scan all photos</button>}
     </div>
   );
 }
@@ -1041,7 +1136,7 @@ function PreviewModal(props: { photo: PhotoItem; result?: Result; sens: typeof S
           <div className="preview-inner">
             <img src={src} alt={photo.name} onError={onError} />
             {result?.faces.map((f, i) => {
-              const h = { distance: scoreFace(f.descriptor, props.refDescs, props.negDescs), box: f.box };
+              const h = { distance: faceScore(f, props.refDescs, props.negDescs), box: f.box };
               const band = Number.isFinite(h.distance) ? classify(h.distance, sens) : 'none';
               return (
                 <span key={i} className={`facebox ${band}`} title={band !== 'none' ? `${similarityPercent(h.distance)}% similarity` : ''}
