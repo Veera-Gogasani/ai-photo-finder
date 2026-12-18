@@ -158,3 +158,12 @@ h3 { font-size: 17px; }
 .camera-overlay { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 20px; color: #fff; background: rgba(11,31,68,.55); font-size: 14px; }
 .camera-count { position: absolute; inset: 0; display: grid; place-items: center; color: #fff; font-size: 96px; font-weight: 800; text-shadow: 0 4px 24px rgba(0,0,0,.5); }
 .howto { margin: 4px 0 12px; padding-left: 20px; color: var(--muted); font-size: 14px; line-height: 1.6; }
+.src-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; background: var(--blue-50); padding: 4px; border-radius: 10px; margin: 8px 0 12px; }
+.src-tab { border: 0; background: transparent; padding: 8px 6px; border-radius: 8px; font-size: 13px; font-weight: 600; color: var(--navy-800); cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px; line-height: 1.2; }
+.src-tab.active { background: var(--white); box-shadow: 0 1px 3px rgba(11,31,68,.15); color: var(--navy-900); }
+.src-default { font-size: 10px; font-weight: 700; color: var(--green); text-transform: uppercase; letter-spacing: .05em; }
+.change-src { margin-top: 12px; border-top: 1px dashed var(--line); padding-top: 10px; }
+.change-src summary { cursor: pointer; color: var(--blue-500); font-size: 13px; font-weight: 600; }
+.inline-form { display: flex; gap: 6px; }
+.inline-form input { flex: 1; min-width: 0; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; font: inherit; font-size: 13px; }
+.inline-form .btn { flex: none; }

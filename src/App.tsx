@@ -30,6 +30,14 @@ export default function App() {
   const [indexing, setIndexing] = useState(false);
   const [source, setSource] = useState<'sharepoint' | 'local' | null>(null);
   const [authError, setAuthError] = useState('');
+  const [srcTab, setSrcTab] = useState<'folder' | 'sharepoint' | 'device'>('folder');
+  // Optional per-device overrides of the configured sources (not secret; stored in this browser only).
+  const readLS = (k: string) => { try { return localStorage.getItem(k) ?? ''; } catch { return ''; } };
+  const writeLS = (k: string, v: string) => { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k); } catch { /* ignore */ } };
+  const [customLink, setCustomLink] = useState(() => readLS('apf.folderLink'));
+  const [customSp, setCustomSp] = useState(() => readLS('apf.sharePointUrl'));
+  const [linkDraft, setLinkDraft] = useState('');
+  const [spDraft, setSpDraft] = useState('');
   const folderInputRef = useRef<HTMLInputElement>(null);
   const filesInputRef = useRef<HTMLInputElement>(null);
 
@@ -75,8 +83,10 @@ export default function App() {
       try {
         const acc = await auth.initAuth(c);
         setAccount(acc);
+        if (acc) setSrcTab('sharepoint');
       } catch (e) {
         const msg = (e as Error).message || '';
+        setSrcTab('sharepoint');
         setAuthError(
           /access_denied|consent|AADSTS65001|AADSTS90094/i.test(msg)
             ? 'Microsoft 365 sign-in for this app needs one-time approval from your IT team. Until then, use a downloaded folder below.'
@@ -88,6 +98,21 @@ export default function App() {
     loadFaceModels().catch(() => {}); // warm up in background
   }, []);
 
+  const folderLink = customLink || cfg?.photoFolderLink || '';
+  const isHttps = (v: string) => { try { return new URL(v).protocol === 'https:'; } catch { return false; } };
+  const saveFolderLink = () => {
+    const v = linkDraft.trim();
+    if (!isHttps(v)) return setToast('Please paste a full https:// folder link.');
+    writeLS('apf.folderLink', v); setCustomLink(v); setLinkDraft(''); setToast('Folder link saved on this device.');
+  };
+  const resetFolderLink = () => { writeLS('apf.folderLink', ''); setCustomLink(''); setToast('Back to the default event folder.'); };
+  const saveSpLink = () => {
+    const v = spDraft.trim();
+    if (!isHttps(v) || !/sharepoint/i.test(new URL(v).hostname)) return setToast('Please paste a SharePoint or OneDrive for Business folder link.');
+    writeLS('apf.sharePointUrl', v); setCustomSp(v); setSpDraft(''); setToast('SharePoint folder saved on this device. Click Connect to use it.');
+  };
+  const resetSpLink = () => { writeLS('apf.sharePointUrl', ''); setCustomSp(''); setToast('Back to the default SharePoint folder.'); };
+
   // ---------- connect & index ----------
   const connect = useCallback(async () => {
     if (!cfg || !clientRef.current) return;
@@ -97,7 +122,7 @@ export default function App() {
     setSource('sharepoint');
     setMessage('Checking your access to the event photo folder…');
     try {
-      const f = await resolveFolder(clientRef.current, cfg.sharePointFolderUrl);
+      const f = await resolveFolder(clientRef.current, customSp || cfg.sharePointFolderUrl);
       setFolder(f);
       setPhase('connected');
       setIndexing(true);
@@ -118,7 +143,7 @@ export default function App() {
         setPhase('error');
       }
     }
-  }, [cfg, account]);
+  }, [cfg, account, customSp]);
 
   const handleLocalFiles = (files: FileList | null) => {
     if (!files || !files.length) return;
@@ -333,56 +358,77 @@ export default function App() {
                   </>
                 ) : (
                   <>
-                    {(() => {
-                      const spBlock = (
-                        <>
-                          {cfg?.photoFolderLink ? (
-                            <p className="muted small"><b>Have company SharePoint access approved by IT?</b> Sign in to search without downloading.</p>
-                          ) : (
-                            <p className="muted">Uses the official Microsoft sign-in page. Your password is never shared with this app.</p>
-                          )}
-                          <button className={`btn ${cfg?.photoFolderLink ? 'btn-outline' : 'btn-primary btn-lg'}`} onClick={connect} disabled={phase === 'connecting'}>
-                            {phase === 'connecting' ? 'Connecting…' : 'Connect to Company SharePoint'}
-                          </button>
-                          {phase === 'connecting' && <p className="muted small">{message}</p>}
-                          {authError && <div className="alert alert-warn">{authError}</div>}
-                        </>
-                      );
-                      const localBlock = (
-                        <>
-                          {cfg?.photoFolderLink ? (
-                            <ol className="howto">
-                              <li>Click <b>Open the photo folder</b> → <b>Download</b>, then unzip the file.</li>
-                              <li>Click <b>Browse folder</b> and pick the unzipped folder.</li>
-                            </ol>
-                          ) : (
-                            <p className="muted small">
-                              <b>Use a downloaded folder</b> — in OneDrive open <b>{folder?.name ?? 'VYBE 2026'}</b>, click <b>Download</b>, unzip it, then click <b>Browse folder</b> and pick it.
-                            </p>
-                          )}
-                          {cfg?.photoFolderLink && (
-                            <a className="btn btn-primary btn-lg" href={cfg.photoFolderLink} target="_blank" rel="noreferrer" style={{ marginBottom: 8 }}>
-                              Open the photo folder ↗
-                            </a>
-                          )}
-                          <div className="btn-row">
-                            <button className={`btn ${cfg?.photoFolderLink ? 'btn-primary' : 'btn-outline'}`} style={{ flex: 1 }} onClick={() => folderInputRef.current?.click()}>Browse folder</button>
-                            <button className="btn btn-outline" onClick={() => filesInputRef.current?.click()}>Select photos</button>
+                    <div className="src-tabs" role="tablist" aria-label="Photo source">
+                      {([
+                        ['folder', 'Event folder'],
+                        ['sharepoint', 'Company SharePoint'],
+                        ['device', 'My device'],
+                      ] as const).map(([k, label]) => (
+                        <button key={k} role="tab" aria-selected={srcTab === k} className={`src-tab ${srcTab === k ? 'active' : ''}`} onClick={() => setSrcTab(k)}>
+                          {label}{k === 'folder' && <span className="src-default">Default</span>}
+                        </button>
+                      ))}
+                    </div>
+
+                    {srcTab === 'folder' && (
+                      <>
+                        <ol className="howto">
+                          <li>Click <b>Open the photo folder</b> → <b>Download</b>, then unzip the file.</li>
+                          <li>Click <b>Browse folder</b> and pick the unzipped folder.</li>
+                        </ol>
+                        {folderLink ? (
+                          <a className="btn btn-primary btn-lg" href={folderLink} target="_blank" rel="noreferrer" style={{ marginBottom: 8 }}>Open the photo folder ↗</a>
+                        ) : (
+                          <div className="alert alert-warn">No photo folder link is set yet. Add one below.</div>
+                        )}
+                        <button className="btn btn-primary" style={{ width: '100%' }} onClick={() => folderInputRef.current?.click()}>Browse folder</button>
+                        <details className="change-src" open={!folderLink}>
+                          <summary>Use a different folder link</summary>
+                          <p className="muted small">Paste a shared OneDrive, SharePoint or Google Drive folder link. It is saved on this device only.</p>
+                          <div className="inline-form">
+                            <input type="url" placeholder="https://1drv.ms/f/…" value={linkDraft} onChange={(e) => setLinkDraft(e.target.value)} aria-label="Folder link" />
+                            <button className="btn btn-outline" onClick={saveFolderLink}>Save</button>
                           </div>
-                          <p className="muted small">Photos stay on your device; nothing is uploaded.</p>
-                          <input ref={folderInputRef} type="file" hidden multiple
-                            {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
-                            onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />
-                          <input ref={filesInputRef} type="file" hidden multiple accept="image/*,.heic,.heif"
-                            onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />
-                        </>
-                      );
-                      return cfg?.photoFolderLink ? (
-                        <>{localBlock}<div className="or"><span>or</span></div>{spBlock}</>
-                      ) : (
-                        <>{spBlock}<div className="or"><span>or</span></div>{localBlock}</>
-                      );
-                    })()}
+                          {customLink && <button className="link small" onClick={resetFolderLink}>Reset to the default event folder</button>}
+                        </details>
+                      </>
+                    )}
+
+                    {srcTab === 'sharepoint' && (
+                      <>
+                        <p className="muted small">Search the company SharePoint folder directly, with no download. Uses the official Microsoft sign-in page. Needs one-time IT approval of this app.</p>
+                        <button className="btn btn-primary btn-lg" onClick={connect} disabled={phase === 'connecting'}>
+                          {phase === 'connecting' ? 'Connecting…' : 'Connect to Company SharePoint'}
+                        </button>
+                        {phase === 'connecting' && <p className="muted small">{message}</p>}
+                        {authError && <div className="alert alert-warn">{authError}</div>}
+                        <details className="change-src">
+                          <summary>Use a different SharePoint folder</summary>
+                          <p className="muted small">Paste the SharePoint or OneDrive for Business folder link. It is saved on this device only.</p>
+                          <div className="inline-form">
+                            <input type="url" placeholder="https://<company>.sharepoint.com/…" value={spDraft} onChange={(e) => setSpDraft(e.target.value)} aria-label="SharePoint folder link" />
+                            <button className="btn btn-outline" onClick={saveSpLink}>Save</button>
+                          </div>
+                          {customSp && <button className="link small" onClick={resetSpLink}>Reset to the default SharePoint folder</button>}
+                        </details>
+                      </>
+                    )}
+
+                    {srcTab === 'device' && (
+                      <>
+                        <p className="muted small">Pick a folder (with all sub-folders) or individual photos already on this computer or phone.</p>
+                        <div className="btn-row">
+                          <button className="btn btn-primary" style={{ flex: 1 }} onClick={() => folderInputRef.current?.click()}>Browse folder</button>
+                          <button className="btn btn-outline" onClick={() => filesInputRef.current?.click()}>Select photos</button>
+                        </div>
+                      </>
+                    )}
+                    <p className="muted small">{srcTab === 'sharepoint' ? 'Photos are read with your own Microsoft 365 permissions.' : 'Photos stay on your device; nothing is uploaded.'}</p>
+                    <input ref={folderInputRef} type="file" hidden multiple
+                      {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+                      onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />
+                    <input ref={filesInputRef} type="file" hidden multiple accept="image/*,.heic,.heif"
+                      onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />
                   </>
                 )}
                 {phase === 'denied' && <div className="alert alert-error"><b>Access denied.</b> {message} <button className="link" onClick={() => setPhase('signedOut')}>Use a downloaded folder instead</button></div>}
