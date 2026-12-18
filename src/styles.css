@@ -390,3 +390,7 @@ select { padding: 6px 8px; border-radius: var(--r-sm); border: 1px solid var(--l
 .scan-stats .found b { color: var(--frame); }
 .scan-note { font-size: 13px; color: #a9b8d6; margin-bottom: 0; }
 .scan .link { color: #9ec0ff; }
+.step.drag { border-color: var(--blue); box-shadow: 0 0 0 4px rgba(51,88,244,.18); }
+.drop-hint { position: absolute; inset: 0; z-index: 3; display: grid; place-items: center; text-align: center; padding: 20px; border-radius: var(--r-lg);
+  background: rgba(233,240,254,.94); border: 2px dashed var(--blue); color: var(--ink); font-family: var(--display); font-weight: 600; }
+.drop-tip { color: var(--muted); }

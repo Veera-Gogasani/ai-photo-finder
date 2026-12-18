@@ -161,9 +161,11 @@ export interface FaceObs {
   clothing?: Float32Array;
   /** Second descriptor of the same face straightened upright (tilted heads only). Matching uses the closer one. */
   alt?: Float32Array;
+  /** Original + mirrored descriptor averaged (borderline faces only) — steadier under pose and light. */
+  flip?: Float32Array;
 }
 
-type Det = { descriptor: Float32Array; alt?: Float32Array; x: number; y: number; w: number; h: number; score: number; tile: boolean };
+type Det = { descriptor: Float32Array; alt?: Float32Array; flip?: Float32Array; x: number; y: number; w: number; h: number; score: number; tile: boolean };
 
 /** Head tilt (roll) in degrees, from the eye centres. */
 function rollOf(lm: faceapi.FaceLandmarks68): number {
@@ -245,7 +247,27 @@ function iou(a: Det, b: Det): number {
  * overlapping tiles (2×2, and 3×3 for very large photos), each analysed at full detector
  * resolution. Duplicates are merged, keeping the sharper (higher-resolution) detection.
  */
-export async function analysePhoto(canvas: HTMLCanvasElement, thorough = true): Promise<FaceObs[]> {
+export type BorderlineCheck = (descriptor: Float32Array, alt?: Float32Array) => boolean;
+
+/**
+ * Mirror test-time augmentation (as in ArcFace pipelines): describe the mirrored face chip and
+ * average it with the original. Cut exactly like face-api's own crop (landmark-aligned box).
+ */
+async function flipAveraged(src: HTMLCanvasElement, box: { x: number; y: number; width: number; height: number }, original: Float32Array) {
+  const [face] = await faceapi.extractFaces(src, [new faceapi.Rect(box.x, box.y, box.width, box.height)]);
+  const m = document.createElement('canvas');
+  m.width = face.width; m.height = face.height;
+  const ctx = m.getContext('2d')!;
+  ctx.translate(m.width, 0); ctx.scale(-1, 1); ctx.drawImage(face, 0, 0);
+  const d = await faceapi.computeFaceDescriptor(m);
+  const mirrored = (Array.isArray(d) ? d[0] : d) as Float32Array;
+  face.width = face.height = m.width = m.height = 0;
+  const avg = new Float32Array(original.length);
+  for (let i = 0; i < avg.length; i++) avg[i] = (original[i] + mirrored[i]) / 2;
+  return avg;
+}
+
+export async function analysePhoto(canvas: HTMLCanvasElement, thorough = true, borderline?: BorderlineCheck): Promise<FaceObs[]> {
   await loadFaceModels();
   const W = canvas.width, H = canvas.height;
   const dets: Det[] = [];
@@ -257,7 +279,11 @@ export async function analysePhoto(canvas: HTMLCanvasElement, thorough = true): 
       if (Math.abs(roll) > 12 && Math.min(b.width, b.height) >= 36) {
         try { alt = await uprightDescriptor(src, r.detection.box, roll); } catch { /* optional */ }
       }
-      dets.push({ descriptor: r.descriptor, alt, x: b.x + ox, y: b.y + oy, w: b.width, h: b.height, score: r.detection.score, tile });
+      let flip: Float32Array | undefined;
+      if (borderline && Math.min(b.width, b.height) >= 30 && borderline(r.descriptor, alt)) {
+        try { flip = await flipAveraged(src, r.alignedRect.box, r.descriptor); } catch { /* optional */ }
+      }
+      dets.push({ descriptor: r.descriptor, alt, flip, x: b.x + ox, y: b.y + oy, w: b.width, h: b.height, score: r.detection.score, tile });
     }
   };
   await add(await detectOn(canvas, 0.3), canvas, 0, 0, false);
@@ -286,5 +312,5 @@ export async function analysePhoto(canvas: HTMLCanvasElement, thorough = true): 
     kept.push(d);
   }
   await new Promise((r) => setTimeout(r, 0));
-  return kept.map((d) => ({ descriptor: d.descriptor, alt: d.alt, score: d.score, clothing: clothingHistogram(canvas, d), box: { x: d.x / W, y: d.y / H, width: d.w / W, height: d.h / H } }));
+  return kept.map((d) => ({ descriptor: d.descriptor, alt: d.alt, flip: d.flip, score: d.score, clothing: clothingHistogram(canvas, d), box: { x: d.x / W, y: d.y / H, width: d.w / W, height: d.h / H } }));
 }

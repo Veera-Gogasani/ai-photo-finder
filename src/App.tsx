@@ -4,12 +4,12 @@ import { loadConfig, missingConfig, type AppConfig } from './lib/config';
 import * as auth from './lib/auth';
 import { GraphClient, GraphError, crawlPhotos, resolveFolder, refreshThumb, type CrawlProgress, type FolderRef, type PhotoItem } from './lib/graph';
 import { extractReference, blobToCanvas, loadFaceModels, type ReferenceFace, type FaceObs } from './lib/face';
-import { adaptiveSensitivity, classify, faceScore, similarityPercent, SENSITIVITY_PRESETS, type FaceHit, type MatchBand } from './lib/matching';
+import { adaptiveSensitivity, centroid, classify, faceScore, similarityPercent, SENSITIVITY_PRESETS, type FaceHit, type MatchBand } from './lib/matching';
 import { matchWithFaceGroup, type MatchSource } from './lib/faceGroups';
 import { runFaceSearch } from './lib/search';
 import { downloadOne, downloadZip } from './lib/download';
 import CameraModal from './components/CameraModal';
-import { photosFromFiles, countFolders } from './lib/localFolder';
+import { photosFromFiles, countFolders, filesFromDrop } from './lib/localFolder';
 import { loadApiPhotos } from './lib/photoApi';
 
 type Phase = 'loading' | 'setup' | 'signedOut' | 'connecting' | 'connected' | 'denied' | 'error';
@@ -65,7 +65,7 @@ export default function App() {
   const [startedAt, setStartedAt] = useState(0);
   const [tookSecs, setTookSecs] = useState(0);
   const phaseClock = useRef({ start: 0, base: 0 }); // when the current phase began, and items done before it
-  const matchRefs = useRef<{ refs: Float32Array[]; negs: Float32Array[]; strong: number }>({ refs: [], negs: [], strong: 0.42 });
+  const matchRefs = useRef<{ refs: Float32Array[]; negs: Float32Array[]; strong: number; review: number }>({ refs: [], negs: [], strong: 0.42, review: 0.57 });
   const [, setTick] = useState(0); // re-render once a second while scanning so speed / time left stay live
   const [results, setResults] = useState<Map<string, Result>>(new Map());
   const [adaptive, setAdaptive] = useState<boolean>(() => { try { return localStorage.getItem('apf.adaptive') !== '0'; } catch { return true; } });
@@ -164,10 +164,19 @@ export default function App() {
     }
   }, [cfg, account, customSp]);
 
-  const handleLocalFiles = (files: FileList | null) => {
+  const [dragging, setDragging] = useState(false);
+  const onDropFolder = async (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragging(false);
+    if (connected) return;
+    setToast('Reading the dropped folder…');
+    const { files, relPaths } = await filesFromDrop(e.dataTransfer);
+    handleLocalFiles(files, relPaths);
+  };
+  const handleLocalFiles = (files: FileList | File[] | null, relPaths?: Map<File, string>) => {
     if (!files || !files.length) return;
     abortRef.current?.abort();
-    const list = photosFromFiles(files);
+    const list = photosFromFiles(files, relPaths);
     if (!list.length) {
       setToast('No JPG, PNG, WEBP or HEIC photos were found in what you selected.');
       return;
@@ -287,6 +296,11 @@ export default function App() {
         thorough,
         onPhase: (phase, total) => { phaseClock.current = { start: Date.now(), base: 0 }; setPhaseInfo({ phase, total, done: 0 }); },
         // Close-ups: skip photos that already have a confident match, do near-misses first.
+        borderline: (desc, alt) => {
+          const { refs, negs, strong, review } = matchRefs.current;
+          const d = faceScore({ descriptor: desc, alt }, refs, negs);
+          return d > strong - 0.03 && d <= review + 0.1;
+        },
         rankRefine: (faces) => {
           const { refs, negs, strong } = matchRefs.current;
           let best = Infinity;
@@ -310,14 +324,18 @@ export default function App() {
   const sens = SENSITIVITY_PRESETS[preset];
   const photoById = useMemo(() => new Map(photos.map((p) => [p.id, p])), [photos]);
   // Everything known about the person: reference photos + faces confirmed as "Me".
-  const refDescs = useMemo(() => [...references.flatMap((r) => [r.descriptor, ...(r.extra ?? [])]), ...confirmed.values()], [references, confirmed]);
+  const refDescs = useMemo(() => {
+    const base = references.map((r) => r.descriptor);
+    const c = centroid(base); // average of 2–3 reference photos, as an extra reference
+    return [...references.flatMap((r) => [r.descriptor, ...(r.extra ?? [])]), ...(c ? [c] : []), ...confirmed.values()];
+  }, [references, confirmed]);
   const negDescs = useMemo(() => [...rejected.values()].flat(), [rejected]);
   // Smart grouping (Google Photos-style face group) — recomputed lazily so scanning stays smooth.
   const deferredResults = useDeferredValue(results);
   const matches = useMemo(() => {
     const list: Match[] = [];
     if (!refDescs.length) return list;
-    const faces: { photoId: string; index: number; descriptor: Float32Array; alt?: Float32Array; clothing?: Float32Array }[] = [];
+    const faces: { photoId: string; index: number; descriptor: Float32Array; alt?: Float32Array; flip?: Float32Array; clothing?: Float32Array }[] = [];
     const confIdx = new Map<string, number>();
     deferredResults.forEach((r, id) => {
       const conf = confirmed.get(id);
@@ -325,7 +343,7 @@ export default function App() {
         const isConf = !!conf && f.descriptor === conf;
         // Weak detections are usually patterns, decorations or blurred background — not faces.
         if (!isConf && (f.score < 0.5 || Math.min(f.box.width, f.box.height) <= 0)) return;
-        faces.push({ photoId: id, index: i, descriptor: f.descriptor, alt: f.alt, clothing: f.clothing });
+        faces.push({ photoId: id, index: i, descriptor: f.descriptor, alt: f.alt, flip: f.flip, clothing: f.clothing });
         if (conf && f.descriptor === conf) confIdx.set(id, i);
       });
     });
@@ -344,7 +362,7 @@ export default function App() {
     });
     return list.sort((a, b) => a.best.distance - b.best.distance);
   }, [deferredResults, sens, photoById, refDescs, negDescs, confirmed, smartGroup, adaptive]);
-  matchRefs.current = { refs: refDescs, negs: negDescs, strong: sens.strong };
+  matchRefs.current = { refs: refDescs, negs: negDescs, strong: sens.strong, review: sens.review };
   useEffect(() => {
     if (!searching) return;
     const t = setInterval(() => setTick((n) => n + 1), 1000);
@@ -519,7 +537,11 @@ export default function App() {
           <main className={`workspace ${searchDone && matches.length ? 'has-results' : ''}`}>
             <div className="stepper">
                 {/* Step 1 */}
-                <section className={`step ${stepState(1)}`}>
+                <section className={`step ${stepState(1)} ${dragging ? 'drag' : ''}`}
+                  onDragOver={(e) => { if (!connected && e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDragging(true); } }}
+                  onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
+                  onDrop={onDropFolder}>
+                  {dragging && <div className="drop-hint">Drop the photo folder here. All sub-folders are included.</div>}
                   <div className="step-mark">{connected ? '✓' : '1'}</div>
                   <div className="step-body">
                     <h3>Choose the photos</h3>
@@ -609,6 +631,7 @@ export default function App() {
                             </div>
                           </>
                         )}
+                        <p className="drop-tip small">Tip: you can also drag and drop the unzipped photo folder onto this card.</p>
                         <input ref={folderInputRef} type="file" hidden multiple
                           {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
                           onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />

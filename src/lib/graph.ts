@@ -166,7 +166,8 @@ export interface CrawlProgress {
   currentFolder: string;
 }
 
-const CHILD_SELECT = 'id,name,size,file,folder,webUrl,parentReference,image';
+const CHILD_SELECT = 'id,name,size,file,folder,webUrl,parentReference,image,remoteItem';
+const MAX_PHOTOS = 10000; // safety limit for very large or looping folder trees
 let customThumbSupported = true;
 
 function pickThumbs(it: any): { small?: Thumb; large?: Thumb } {
@@ -189,17 +190,17 @@ export async function crawlPhotos(
   concurrency = 4,
 ): Promise<PhotoItem[]> {
   const photos: PhotoItem[] = [];
-  const queue: { itemId: string; path: string }[] = [{ itemId: root.itemId, path: root.name }];
+  const queue: { driveId: string; itemId: string; path: string }[] = [{ driveId: root.driveId, itemId: root.itemId, path: root.name }];
   const visited = new Set<string>();
   let scanned = 0;
   let active = 0;
 
-  const childrenUrl = (itemId: string, custom: boolean) =>
-    `/drives/${root.driveId}/items/${itemId}/children?$top=200&$select=${CHILD_SELECT}` +
+  const childrenUrl = (driveId: string, itemId: string, custom: boolean) =>
+    `/drives/${driveId}/items/${itemId}/children?$top=200&$select=${CHILD_SELECT}` +
     `&$expand=thumbnails(${custom ? '$select=medium,large,c1600x1600' : '$select=medium,large'})`;
 
-  async function scanFolder(f: { itemId: string; path: string }) {
-    let url = childrenUrl(f.itemId, customThumbSupported);
+  async function scanFolder(f: { driveId: string; itemId: string; path: string }) {
+    let url = childrenUrl(f.driveId, f.itemId, customThumbSupported);
     let pages: AsyncGenerator<any[]>;
     try {
       pages = client.pages<any>(url, signal);
@@ -209,7 +210,7 @@ export async function crawlPhotos(
     } catch (e) {
       if (customThumbSupported && e instanceof GraphError && e.status === 400) {
         customThumbSupported = false; // tenant rejected custom thumbnail size; retry with defaults
-        url = childrenUrl(f.itemId, false);
+        url = childrenUrl(f.driveId, f.itemId, false);
         for await (const page of client.pages<any>(url, signal)) await handlePage(page, f);
       } else {
         throw e;
@@ -219,19 +220,26 @@ export async function crawlPhotos(
     onProgress({ foldersScanned: scanned, foldersQueued: queue.length + active - 1, photosFound: photos.length, currentFolder: f.path }, []);
   }
 
-  async function handlePage(items: any[], f: { itemId: string; path: string }) {
+  async function handlePage(items: any[], f: { driveId: string; itemId: string; path: string }) {
     const batch: PhotoItem[] = [];
     for (const it of items) {
-      if (it.folder) {
-        if (!visited.has(it.id)) {
-          visited.add(it.id);
-          queue.push({ itemId: it.id, path: `${f.path}/${it.name}` });
+      const r = it.remoteItem;
+      if (it.folder || r?.folder) {
+        // Folder shortcuts ("Add shortcut to My files") point into another drive: follow them.
+        const driveId = r ? r.parentReference?.driveId ?? f.driveId : f.driveId;
+        const itemId = r ? r.id : it.id;
+        const key = `${driveId}:${itemId}`;
+        if (!visited.has(key)) {
+          visited.add(key);
+          queue.push({ driveId, itemId, path: `${f.path}/${it.name}` });
         }
-      } else if (it.file && isSupportedImage(it.name, it.file.mimeType)) {
+      } else if (r?.file && isSupportedImage(it.name, r.file.mimeType) && photos.length + batch.length < MAX_PHOTOS) {
+        batch.push({ id: r.id, driveId: r.parentReference?.driveId ?? f.driveId, name: it.name, folderPath: f.path, size: r.size ?? 0, mimeType: r.file.mimeType, webUrl: r.webUrl ?? it.webUrl });
+      } else if (it.file && isSupportedImage(it.name, it.file.mimeType) && photos.length + batch.length < MAX_PHOTOS) {
         const th = pickThumbs(it);
         batch.push({
           id: it.id,
-          driveId: it.parentReference?.driveId ?? root.driveId,
+          driveId: it.parentReference?.driveId ?? f.driveId,
           name: it.name,
           folderPath: f.path,
           size: it.size ?? 0,
@@ -248,7 +256,7 @@ export async function crawlPhotos(
     }
   }
 
-  visited.add(root.itemId);
+  visited.add(`${root.driveId}:${root.itemId}`);
   await new Promise<void>((resolve, reject) => {
     let failed = false;
     const pump = () => {

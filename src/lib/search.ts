@@ -1,5 +1,5 @@
 import { GraphClient, refreshThumb, getDownloadUrl, type PhotoItem } from './graph';
-import { analysePhoto, blobToCanvas, type FaceObs } from './face';
+import { analysePhoto, blobToCanvas, type BorderlineCheck, type FaceObs } from './face';
 
 async function canDecode(blob: Blob): Promise<boolean> {
   try {
@@ -116,6 +116,8 @@ export interface SearchOptions {
    * number — lower runs first (near-misses first, so extra matches appear early).
    */
   rankRefine?: (faces: FaceObs[]) => number | null;
+  /** Faces near the match line get an extra mirrored reading (only those, to stay fast). */
+  borderline?: BorderlineCheck;
 }
 
 /**
@@ -133,7 +135,7 @@ export async function runFaceSearch(
   signal?: AbortSignal,
   opts: SearchOptions = {},
 ): Promise<void> {
-  const { thorough = true, onPhase, rankRefine } = opts;
+  const { thorough = true, onPhase, rankRefine, borderline } = opts;
   const needDetail: { p: PhotoItem; faces: FaceObs[] }[] = [];
   onPhase?.('quick', photos.length);
   await pipeline(
@@ -141,7 +143,7 @@ export async function runFaceSearch(
     (p) => imageForAnalysis(client, p, 'quick', signal),
     async (p, blob) => {
       const canvas = await blobToCanvas(blob, 1600);
-      const faces = await analysePhoto(canvas, false);
+      const faces = await analysePhoto(canvas, false, borderline);
       canvas.width = canvas.height = 0;
       onResult({ photo: p, faces }, 'quick');
       if (thorough && needsCloseUp(faces)) needDetail.push({ p, faces });
@@ -163,7 +165,7 @@ export async function runFaceSearch(
     (p) => imageForAnalysis(client, p, 'detail', signal),
     async (p, blob) => {
       const canvas = await blobToCanvas(blob, 2400);
-      const faces = await analysePhoto(canvas, true);
+      const faces = await analysePhoto(canvas, true, borderline);
       canvas.width = canvas.height = 0;
       onResult({ photo: p, faces, refined: true }, 'refine');
     },

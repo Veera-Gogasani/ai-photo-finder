@@ -93,24 +93,39 @@ async function graphJson(env, url) {
 }
 
 // Recursive scan of the folder and every sub-folder, following @odata.nextLink.
+const MAX_PHOTOS = 10000; // safety limits for very large or looping folder trees
+const MAX_FOLDERS = 2000;
+
 async function scan(env) {
   const folderPath = env.FOLDER_PATH || 'VYBE-2026';
   const enc = folderPath.split('/').map(encodeURIComponent).join('/');
   const root = await graphJson(env, `/me/drive/root:/${enc}?$select=id,name,folder`);
   if (!root.folder) throw new Error('Configured path is not a folder');
   const photos = [];
-  const queue = [{ id: root.id, path: root.name }];
+  // Breadth-first, cycle-safe walk. Folder shortcuts ("Add shortcut to My files") appear as
+  // remoteItem and live on another drive — follow them too, remembering which drive they're on.
+  const queue = [{ id: root.id, drive: null, path: root.name }];
+  const seen = new Set([`me:${root.id}`]);
   let folders = 0;
-  while (queue.length) {
+  while (queue.length && photos.length < MAX_PHOTOS && folders < MAX_FOLDERS) {
     const batch = queue.splice(0, 6); // a few folders in parallel
     await Promise.all(batch.map(async (f) => {
       folders++;
-      let next = `/me/drive/items/${f.id}/children?$top=999&$select=id,name,size,file,folder`;
+      const base = f.drive ? `/drives/${f.drive}/items/${f.id}` : `/me/drive/items/${f.id}`;
+      let next = `${base}/children?$top=999&$select=id,name,size,file,folder,remoteItem`;
       while (next) {
         const pg = await graphJson(env, next);
         for (const it of pg.value || []) {
-          if (it.folder) queue.push({ id: it.id, path: `${f.path}/${it.name}` });
-          else if (it.file && IMG.test(it.name)) photos.push({ id: it.id, name: it.name, folderPath: f.path, size: it.size || 0 });
+          const r = it.remoteItem;
+          if (it.folder || r?.folder) {
+            const drive = r ? r.parentReference?.driveId || null : f.drive;
+            const id = r ? r.id : it.id;
+            const key = `${drive || 'me'}:${id}`;
+            if (!seen.has(key)) { seen.add(key); queue.push({ id, drive, path: `${f.path}/${it.name}` }); }
+          } else if ((it.file || r?.file) && IMG.test(it.name) && photos.length < MAX_PHOTOS) {
+            const drive = r ? r.parentReference?.driveId || null : f.drive;
+            photos.push({ id: r ? r.id : it.id, ...(drive ? { d: drive } : {}), name: it.name, folderPath: f.path, size: (r ? r.size : it.size) || 0 });
+          }
         }
         next = pg['@odata.nextLink'];
       }
@@ -204,14 +219,15 @@ export default {
         const p = await photoById(env, id);
         if (!p) return json(req, env, { error: 'Not found' }, 404); // only photos inside the configured folder
         if (m[1] === 'thumb') {
-          const up = await graph(env, `/me/drive/items/${p.id}/thumbnails/0/${size}/content`);
+          const itemPath = p.d ? `/drives/${p.d}/items/${p.id}` : `/me/drive/items/${p.id}`;
+          const up = await graph(env, `${itemPath}/thumbnails/0/${size}/content`);
           if (!up.ok) return json(req, env, { error: 'Preview not available' }, up.status === 404 ? 404 : 502);
           const res = new Response(up.body, { headers: { 'Content-Type': up.headers.get('content-type') || 'image/jpeg', 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff', ...corsHeaders(req, env) } });
           const store = res.clone();
           ctx.waitUntil(cache.put(key, new Response(store.body, { headers: { 'Content-Type': store.headers.get('content-type') || 'image/jpeg', 'Cache-Control': 'public, max-age=86400' } })).catch(() => {}));
           return res;
         }
-        const up = await graph(env, `/me/drive/items/${p.id}/content`);
+        const up = await graph(env, `${p.d ? `/drives/${p.d}/items/${p.id}` : `/me/drive/items/${p.id}`}/content`);
         if (!up.ok) return json(req, env, { error: 'File not available' }, 502);
         return new Response(up.body, { headers: { 'Content-Type': up.headers.get('content-type') || 'application/octet-stream', 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(p.name)}`, 'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff', ...corsHeaders(req, env) } });
       }

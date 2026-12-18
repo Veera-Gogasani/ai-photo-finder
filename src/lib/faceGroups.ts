@@ -28,6 +28,7 @@ export interface GroupFace {
   index: number; // face index inside the photo
   descriptor: ArrayLike<number>;
   alt?: ArrayLike<number>; // straightened view of a tilted face
+  flip?: ArrayLike<number>; // original + mirrored average
   clothing?: ArrayLike<number>; // normalised colour histogram of the upper body, if visible
 }
 

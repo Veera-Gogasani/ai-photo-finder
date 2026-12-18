@@ -64,9 +64,19 @@ export function bestHit(hits: FaceHit[]): FaceHit | null {
  * reference, it is treated as someone else — this is how desktop tools learn from corrections.
  */
 /** Scores a detected face using its best view (original or straightened). */
-export function faceScore(f: { descriptor: ArrayLike<number>; alt?: ArrayLike<number> }, refs: ArrayLike<number>[], negatives: ArrayLike<number>[] = []): number {
-  const a = scoreFace(f.descriptor, refs, negatives);
-  return f.alt ? Math.min(a, scoreFace(f.alt, refs, negatives)) : a;
+export function faceScore(f: { descriptor: ArrayLike<number>; alt?: ArrayLike<number>; flip?: ArrayLike<number> }, refs: ArrayLike<number>[], negatives: ArrayLike<number>[] = []): number {
+  let a = scoreFace(f.descriptor, refs, negatives);
+  if (f.alt) a = Math.min(a, scoreFace(f.alt, refs, negatives));
+  if (f.flip) a = Math.min(a, scoreFace(f.flip, refs, negatives));
+  return a;
+}
+
+/** Average of several reference descriptors — a steadier "centre" of the person's face. */
+export function centroid(descs: ArrayLike<number>[]): Float32Array | null {
+  if (descs.length < 2) return null;
+  const c = new Float32Array(descs[0].length);
+  for (const d of descs) for (let i = 0; i < c.length; i++) c[i] += d[i] / descs.length;
+  return c;
 }
 
 export function scoreFace(desc: ArrayLike<number>, refs: ArrayLike<number>[], negatives: ArrayLike<number>[] = []): number {
