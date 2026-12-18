@@ -40,6 +40,7 @@ WORKERS = int(os.environ.get("INDEX_WORKERS", "0"))  # 0 = automatic
 
 # Cosine-similarity bands for ArcFace-style 512-D codes (different people sit near 0).
 STRONG, LIKELY, REVIEW = 0.45, 0.33, 0.25
+EXPAND_FROM = 0.55  # matches at least this sure seed the face group
 
 DATA.mkdir(parents=True, exist_ok=True)
 
@@ -231,10 +232,37 @@ async def match(
     pos = [key[k] for k in json.loads(positives) if k in key][:50]
     neg = [key[k] for k in json.loads(negatives) if k in key][:200]
     R = np.stack(refs + [emb[p] for p in pos])
-    sims = (emb @ R.T).max(axis=1)  # best similarity to any reference / confirmed face
-    if neg:
-        nsim = (emb @ emb[neg].T).max(axis=1)
-        sims = np.where(nsim > sims + 0.02, -1.0, sims)  # closer to a "Not me" face → someone else
+    pid_of = np.array([f["pid"] for f in faces])
+    nsim = (emb @ emb[neg].T).max(axis=1) if neg else None
+
+    def score(ref_matrix: np.ndarray) -> np.ndarray:
+        s = (emb @ ref_matrix.T).max(axis=1)  # best similarity to any reference / confirmed face
+        if nsim is not None:
+            s = np.where(nsim > s + 0.02, -1.0, s)  # closer to a "Not me" face -> someone else
+        return s
+
+    sims = score(R)
+    via = np.zeros(len(sims), dtype=bool)  # True = found through the face group
+    # Face-group expansion (Google Photos / Immich style): the most confident matches become extra
+    # references, so side-on or partly hidden faces that resemble your OTHER event photos are found.
+    for _ in range(2):
+        conf = [n for n in np.argsort(-sims)[:25] if sims[n] >= EXPAND_FROM]
+        # one face per photo, and never the face already counted
+        seen, extra = set(), []
+        for n in conf:
+            if pid_of[n] not in seen:
+                seen.add(pid_of[n])
+                extra.append(n)
+        if len(extra) < 2:
+            break
+        G = emb[extra]
+        g = np.sort(emb @ G.T, axis=1)[:, -2:].mean(axis=1)  # must resemble at least TWO group faces
+        if nsim is not None:
+            g = np.where(nsim > g + 0.02, -1.0, g)
+        cand = np.minimum(g * 0.97, STRONG - 0.001)  # group evidence tops out at "likely"
+        lifted = (cand > sims) & (cand >= LIKELY)  # only ever raises a score
+        via |= lifted
+        sims = np.where(lifted, cand, sims)
     best: dict[str, tuple[float, int]] = {}
     for n in np.nonzero(sims >= REVIEW)[0]:
         f = faces[n]
@@ -245,7 +273,7 @@ async def match(
     for pid, (s, n) in best.items():
         f = faces[n]
         band = "strong" if s >= STRONG else "likely" if s >= LIKELY else "review"
-        out.append({"id": pid, "face": f"{pid}#{f['i']}", "score": round(s, 4), "band": band, "box": f["box"], "faces": photos.get(pid, {}).get("n", 0)})
+        out.append({"id": pid, "face": f"{pid}#{f['i']}", "score": round(s, 4), "band": band, "box": f["box"], "faces": photos.get(pid, {}).get("n", 0), "group": bool(via[n])})
     out.sort(key=lambda m: -m["score"])
     return {"matches": out, "indexed": len(photos), "faces": len(faces)}
 

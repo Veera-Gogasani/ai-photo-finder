@@ -21,6 +21,7 @@ export interface EngineMatch {
   band: 'strong' | 'likely' | 'review';
   box: [number, number, number, number]; // relative x, y, w, h
   faces: number;
+  group?: boolean; // found through the face group (resembles your other confident matches)
 }
 
 async function getJson<T>(url: string, ms = 5000): Promise<T> {

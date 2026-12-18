@@ -388,7 +388,7 @@ export default function App() {
         const conf = instantPos.includes(m.face);
         const p = conf ? 100 : cosinePercent(m.score);
         list.push({ photo, best: { distance: 0.25 + (1 - p / 100) * 0.875, box: { x: m.box[0], y: m.box[1], width: m.box[2], height: m.box[3] } },
-          band: conf ? 'strong' : m.band, faceCount: m.faces, confirmed: conf, via: 'reference', engineFace: m.face });
+          band: conf ? 'strong' : m.band, faceCount: m.faces, confirmed: conf, via: m.group && !conf ? 'group' : 'reference', engineFace: m.face });
       }
       return list.sort((a, b) => a.best.distance - b.best.distance);
     }
