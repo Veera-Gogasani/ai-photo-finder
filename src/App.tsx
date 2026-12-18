@@ -310,7 +310,9 @@ export default function App() {
           <>
             <section className="hero">
               <h1>Find My Event Photos</h1>
-              <p>Sign in with your company Microsoft 365 account, add a selfie, and we'll search every folder of <b>{folder?.name ?? 'VYBE 2026'}</b> for photos of you.</p>
+              <p>{cfg?.photoFolderLink
+                ? <>Get the event photos, add a selfie, and we'll search every folder of <b>{folder?.name ?? 'VYBE 2026'}</b> for photos of you — right on your device.</>
+                : <>Sign in with your company Microsoft 365 account, add a selfie, and we'll search every folder of <b>{folder?.name ?? 'VYBE 2026'}</b> for photos of you.</>}</p>
             </section>
 
             <section className="steps">
@@ -331,31 +333,56 @@ export default function App() {
                   </>
                 ) : (
                   <>
-                    <p className="muted">Uses the official Microsoft sign-in page. Your password is never shared with this app.</p>
-                    <button className="btn btn-primary btn-lg" onClick={connect} disabled={phase === 'connecting'}>
-                      {phase === 'connecting' ? 'Connecting…' : 'Connect to Company SharePoint'}
-                    </button>
-                    {phase === 'connecting' && <p className="muted small">{message}</p>}
-                    {authError && <div className="alert alert-warn">{authError}</div>}
-                    <div className="or"><span>or</span></div>
-                    <p className="muted small">
-                      <b>Use a downloaded folder</b> — {cfg?.photoFolderLink ? <>click <b>Open the photo folder</b></> : <>in OneDrive open <b>{folder?.name ?? 'VYBE 2026'}</b></>}, click <b>Download</b>, unzip it, then click <b>Browse folder</b> and pick it.
-                      Photos stay on your device; nothing is uploaded.
-                    </p>
-                    {cfg?.photoFolderLink && (
-                      <a className="btn btn-primary btn-lg" href={cfg.photoFolderLink} target="_blank" rel="noreferrer" style={{ marginBottom: 8 }}>
-                        Open the photo folder ↗
-                      </a>
-                    )}
-                    <div className="btn-row">
-                      <button className="btn btn-outline" onClick={() => folderInputRef.current?.click()}>Browse folder</button>
-                      <button className="btn btn-outline" onClick={() => filesInputRef.current?.click()}>Select photos</button>
-                    </div>
-                    <input ref={folderInputRef} type="file" hidden multiple
-                      {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
-                      onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />
-                    <input ref={filesInputRef} type="file" hidden multiple accept="image/*,.heic,.heif"
-                      onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />
+                    {(() => {
+                      const spBlock = (
+                        <>
+                          {cfg?.photoFolderLink ? (
+                            <p className="muted small"><b>Have company SharePoint access approved by IT?</b> Sign in to search without downloading.</p>
+                          ) : (
+                            <p className="muted">Uses the official Microsoft sign-in page. Your password is never shared with this app.</p>
+                          )}
+                          <button className={`btn ${cfg?.photoFolderLink ? 'btn-outline' : 'btn-primary btn-lg'}`} onClick={connect} disabled={phase === 'connecting'}>
+                            {phase === 'connecting' ? 'Connecting…' : 'Connect to Company SharePoint'}
+                          </button>
+                          {phase === 'connecting' && <p className="muted small">{message}</p>}
+                          {authError && <div className="alert alert-warn">{authError}</div>}
+                        </>
+                      );
+                      const localBlock = (
+                        <>
+                          {cfg?.photoFolderLink ? (
+                            <ol className="howto">
+                              <li>Click <b>Open the photo folder</b> → <b>Download</b>, then unzip the file.</li>
+                              <li>Click <b>Browse folder</b> and pick the unzipped folder.</li>
+                            </ol>
+                          ) : (
+                            <p className="muted small">
+                              <b>Use a downloaded folder</b> — in OneDrive open <b>{folder?.name ?? 'VYBE 2026'}</b>, click <b>Download</b>, unzip it, then click <b>Browse folder</b> and pick it.
+                            </p>
+                          )}
+                          {cfg?.photoFolderLink && (
+                            <a className="btn btn-primary btn-lg" href={cfg.photoFolderLink} target="_blank" rel="noreferrer" style={{ marginBottom: 8 }}>
+                              Open the photo folder ↗
+                            </a>
+                          )}
+                          <div className="btn-row">
+                            <button className={`btn ${cfg?.photoFolderLink ? 'btn-primary' : 'btn-outline'}`} style={{ flex: 1 }} onClick={() => folderInputRef.current?.click()}>Browse folder</button>
+                            <button className="btn btn-outline" onClick={() => filesInputRef.current?.click()}>Select photos</button>
+                          </div>
+                          <p className="muted small">Photos stay on your device; nothing is uploaded.</p>
+                          <input ref={folderInputRef} type="file" hidden multiple
+                            {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+                            onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />
+                          <input ref={filesInputRef} type="file" hidden multiple accept="image/*,.heic,.heif"
+                            onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />
+                        </>
+                      );
+                      return cfg?.photoFolderLink ? (
+                        <>{localBlock}<div className="or"><span>or</span></div>{spBlock}</>
+                      ) : (
+                        <>{spBlock}<div className="or"><span>or</span></div>{localBlock}</>
+                      );
+                    })()}
                   </>
                 )}
                 {phase === 'denied' && <div className="alert alert-error"><b>Access denied.</b> {message} <button className="link" onClick={() => setPhase('signedOut')}>Use a downloaded folder instead</button></div>}
