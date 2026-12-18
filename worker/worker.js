@@ -153,6 +153,39 @@ async function getMeta(env, ctx) {
   return meta;
 }
 
+// ---- GitHub Actions identity (OIDC): lets the indexing job upload without any stored secret ----
+const GH_ISSUER = 'https://token.actions.githubusercontent.com';
+let ghKeys = { at: 0, keys: [] };
+const b64urlBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+async function verifyGitHubJob(env, authHeader) {
+  const tok = (authHeader || '').replace(/^Bearer\s+/i, '');
+  const parts = tok.split('.');
+  if (parts.length !== 3 || !env.GITHUB_REPOSITORY) return false;
+  const header = JSON.parse(new TextDecoder().decode(b64urlBytes(parts[0])));
+  const claims = JSON.parse(new TextDecoder().decode(b64urlBytes(parts[1])));
+  if (header.alg !== 'RS256') return false;
+  if (Date.now() - ghKeys.at > 3600_000 || !ghKeys.keys.some((k) => k.kid === header.kid)) {
+    const jwks = await (await fetch(`${GH_ISSUER}/.well-known/jwks`)).json();
+    ghKeys = { at: Date.now(), keys: jwks.keys || [] };
+  }
+  const jwk = ghKeys.keys.find((k) => k.kid === header.kid);
+  if (!jwk) return false;
+  const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+  const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64urlBytes(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+  const now = Date.now() / 1000;
+  return ok && claims.iss === GH_ISSUER && claims.aud === 'ai-photo-finder-api' && claims.repository === env.GITHUB_REPOSITORY
+    && claims.ref === 'refs/heads/main' && claims.event_name !== 'pull_request' && claims.exp > now && (claims.nbf || 0) <= now + 60;
+}
+
+async function keyOk(env, req) {
+  const key = req.headers.get('X-Engine-Key') || '';
+  if (key && env.ENGINE_KEY_SHA256) {
+    const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key)))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    if (digest === env.ENGINE_KEY_SHA256) return true;
+  }
+  try { return await verifyGitHubJob(env, req.headers.get('Authorization')); } catch { return false; }
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -197,6 +230,29 @@ export default {
       }
 
       // ---- public read-only API ----
+      // Cloud face index, built by the GitHub Actions job (key-protected upload), read by the web app.
+      if (url.pathname === '/api/faceindex') {
+        if (req.method === 'POST') {
+          if (!(await keyOk(env, req))) return json(req, env, { error: 'Forbidden' }, 403);
+          // Stored as-is (no parsing: large JSON would exceed the free plan's CPU limit). The summary
+          // comes in a header so the app can show progress without downloading the index.
+          const body = await req.text();
+          if (body.length > 24 * 1024 * 1024) return json(req, env, { error: 'Index too large' }, 413);
+          if (!body.startsWith('{') || !body.includes('"emb"')) return json(req, env, { error: 'Bad index' }, 400);
+          let meta = {};
+          try { meta = JSON.parse(req.headers.get('X-Index-Meta') || '{}'); } catch { /* ignore */ }
+          await env.APF_KV.put('faceindex', body);
+          await env.APF_KV.put('faceindex_meta', JSON.stringify({ model: String(meta.model || ''), photos: Number(meta.photos) || 0, faces: Number(meta.faces) || 0, total: Number(meta.total) || 0, updatedAt: new Date().toISOString() }));
+          return json(req, env, { ok: true });
+        }
+        if (url.searchParams.get('meta') === '1') {
+          const m = await env.APF_KV.get('faceindex_meta', 'json');
+          return json(req, env, m || { photos: 0, faces: 0 }, 200, { 'Cache-Control': 'no-store' });
+        }
+        const raw = await env.APF_KV.get('faceindex', 'text');
+        if (!raw) return json(req, env, { error: 'No index yet' }, 404);
+        return new Response(raw, { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...corsHeaders(req, env) } });
+      }
       // Instant-search engine (Python server on the owner's PC): where the web app can reach it.
       if (url.pathname === '/api/engine') {
         if (req.method === 'POST') {

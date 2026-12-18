@@ -18,3 +18,4 @@ for (const m of models) {
   }
 }
 console.log('Face models copied to public/models');
+

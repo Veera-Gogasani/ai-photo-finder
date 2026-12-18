@@ -15,3 +15,4 @@ engine/.venv/
 engine/engine.key
 engine/cloudflared*
 engine/__pycache__/
+public/ort/

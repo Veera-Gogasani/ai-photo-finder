@@ -9,6 +9,8 @@ FOLDER_PATH = "VYBE-2026"
 OWNER_DRIVE_ID = "63ae66b251083acf"
 ALLOWED_ORIGINS = "https://veera-gogasani.github.io"
 # SHA-256 of the instant-search engine key (the key itself stays on the engine PC; the hash is safe to publish)
+# The GitHub repository whose Actions job may upload the face index (verified with GitHub OIDC; no secret)
+GITHUB_REPOSITORY = "Veera-Gogasani/ai-photo-finder"
 ENGINE_KEY_SHA256 = "ef7a5a002bdfd4bc70448bd51920489dd858eaf1206fbba65325822117c46829"
 
 [[kv_namespaces]]

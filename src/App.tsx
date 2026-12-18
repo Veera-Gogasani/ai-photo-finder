@@ -11,6 +11,7 @@ import { downloadOne, downloadZip } from './lib/download';
 import CameraModal from './components/CameraModal';
 import { photosFromFiles, countFolders, filesFromDrop } from './lib/localFolder';
 import { cosinePercent, discoverEngine, engineHealth, instantMatch, type EngineHealth, type EngineMatch } from './lib/engine';
+import { cloudIndexMeta, loadCloudIndex, matchCloud, selfieCode, type CloudIndexMeta } from './lib/cloudSearch';
 import { loadApiPhotos } from './lib/photoApi';
 
 type Phase = 'loading' | 'setup' | 'signedOut' | 'connecting' | 'connected' | 'denied' | 'error';
@@ -51,6 +52,9 @@ export default function App() {
   const [engine, setEngine] = useState<{ url: string; health: EngineHealth } | null>(null);
   const [instant, setInstant] = useState<EngineMatch[] | null>(null);
   const [instantBusy, setInstantBusy] = useState(false);
+  const [instantMsg, setInstantMsg] = useState('');
+  const [cloudMeta, setCloudMeta] = useState<CloudIndexMeta | null>(null);
+  const refCodes = useRef(new Map<Blob, Float32Array>()); // selfie face codes (memory only)
   const [instantPos, setInstantPos] = useState<string[]>([]);
   const [instantNeg, setInstantNeg] = useState<string[]>([]);
   const reference = references[0] ?? null;
@@ -215,12 +219,38 @@ export default function App() {
     return () => { stop = true; clearInterval(t); };
   }, [cfg?.photoApiUrl, engine?.url, engine?.health.indexing]);
 
+  // Cloud face index (built by GitHub Actions): preferred whenever it exists.
+  useEffect(() => {
+    if (!cfg?.photoApiUrl) return;
+    let stop = false;
+    const look = async () => { const m = await cloudIndexMeta(cfg.photoApiUrl!); if (!stop) setCloudMeta(m); };
+    look();
+    const t = setInterval(look, 120000);
+    return () => { stop = true; clearInterval(t); };
+  }, [cfg?.photoApiUrl]);
+
   const runInstant = async (pos = instantPos, neg = instantNeg) => {
-    if (!engine || !refBlobs.current.length) return;
+    if ((!engine && !cloudMeta) || !refBlobs.current.length) return;
     setInstantBusy(true);
+    setInstantMsg('');
     try {
       const t0 = Date.now();
-      const m = await instantMatch(engine.url, refBlobs.current, pos, neg);
+      let m: EngineMatch[];
+      if (cloudMeta && cfg?.photoApiUrl) {
+        const codes: Float32Array[] = [];
+        for (const b of refBlobs.current) {
+          let c = refCodes.current.get(b);
+          if (!c) {
+            c = await selfieCode(await blobToCanvas(b, 1280), setInstantMsg);
+            refCodes.current.set(b, c);
+          }
+          codes.push(c);
+        }
+        setInstantMsg('Comparing with every event photo…');
+        m = matchCloud(await loadCloudIndex(cfg.photoApiUrl), codes, pos, neg);
+      } else {
+        m = await instantMatch(engine!.url, refBlobs.current, pos, neg);
+      }
       setInstant(m);
       setSearchDone(true);
       setTookSecs(Math.max(1, Math.round((Date.now() - t0) / 1000)));
@@ -228,6 +258,7 @@ export default function App() {
       setToast(`${(e as Error).message} You can still use "Scan in my browser".`);
     } finally {
       setInstantBusy(false);
+      setInstantMsg('');
     }
   };
 
@@ -293,6 +324,7 @@ export default function App() {
     abortRef.current?.abort();
     setReferences([]);
     refBlobs.current = [];
+    refCodes.current.clear();
     setInstant(null);
     setInstantPos([]);
     setInstantNeg([]);
@@ -777,27 +809,32 @@ export default function App() {
                   <div className="step-mark">{searchDone ? '✓' : '3'}</div>
                   <div className="step-body">
                     <h3>Search the photos</h3>
-                    {engine && engine.health.indexed > 0 && !searching && (
+                    {(cloudMeta || (engine && engine.health.indexed > 0)) && !searching && (
                       <div className="instant">
                         <div className="instant-head">
                           <span className="bolt" aria-hidden="true">⚡</span>
                           <div>
                             <b>Instant search is on</b>
-                            <span>{engine.health.indexing
-                              ? `Indexing photos: ${engine.health.done.toLocaleString()} of ${engine.health.total.toLocaleString()} ready`
-                              : `${engine.health.indexed.toLocaleString()} photos ready, ${engine.health.faces.toLocaleString()} faces`}</span>
+                            <span>{cloudMeta
+                              ? (cloudMeta.photos < cloudMeta.total
+                                ? `Indexing photos: ${cloudMeta.photos.toLocaleString()} of ${cloudMeta.total.toLocaleString()} ready`
+                                : `${cloudMeta.photos.toLocaleString()} photos ready, ${cloudMeta.faces.toLocaleString()} faces`)
+                              : engine!.health.indexing
+                                ? `Indexing photos: ${engine!.health.done.toLocaleString()} of ${engine!.health.total.toLocaleString()} ready`
+                                : `${engine!.health.indexed.toLocaleString()} photos ready, ${engine!.health.faces.toLocaleString()} faces`}</span>
                           </div>
                         </div>
                         <button className="btn btn-primary btn-lg" disabled={!reference || instantBusy} onClick={() => runInstant()}>
                           {instantBusy ? <><span className="spinner sm light" /> Searching…</> : instant ? 'Search again' : 'Find my photos instantly'}
                         </button>
+                        {instantBusy && instantMsg && <p className="muted small instant-msg">{instantMsg}</p>}
                         {instant && !instantBusy && (
                           <p className="instant-done">✓ Found <b>{matches.filter((m) => m.band !== 'review').length}</b> photo{matches.filter((m) => m.band !== 'review').length === 1 ? '' : 's'} with you in {tookSecs || 1}s, using the high-accuracy face model.</p>
                         )}
                         <button className="link small" disabled={!reference} onClick={() => { setInstant(null); startSearch(false); }}>Scan in my browser instead</button>
                       </div>
                     )}
-                    {engine && engine.health.indexed > 0 && !searching ? null : searching ? (
+                    {(cloudMeta || (engine && engine.health.indexed > 0)) && !searching ? null : searching ? (
                       <button className="btn btn-outline btn-lg" onClick={() => abortRef.current?.abort()}>Stop search</button>
                     ) : (
                       <button className="btn btn-primary btn-lg" disabled={!reference || indexing || !photos.length} onClick={() => startSearch(false)}>
@@ -869,8 +906,8 @@ export default function App() {
                 <div>
                   <h2>{matches.length ? 'Photos with you' : 'Your photos will appear here'}</h2>
                   <div className="metrics">
-                    <Metric value={instant && engine ? engine.health.indexed : processed} label={`of ${photos.length.toLocaleString()} scanned`} />
-                    <Metric value={instant && engine ? engine.health.faces : facesDetected} label="faces checked" />
+                    <Metric value={instant ? (cloudMeta?.photos ?? engine?.health.indexed ?? 0) : processed} label={`of ${photos.length.toLocaleString()} scanned`} />
+                    <Metric value={instant ? (cloudMeta?.faces ?? engine?.health.faces ?? 0) : facesDetected} label="faces checked" />
                     <Metric value={confident} label="photos with you" strong />
                     {counts.review > 0 && <Metric value={counts.review} label="to check" />}
                   </div>
