@@ -16,7 +16,10 @@ export function loadFaceModels(): Promise<void> {
   if (!loading) {
     loading = (async () => {
       const url = `${import.meta.env.BASE_URL}models`;
-      await (faceapi.tf as any).ready?.();
+      const tf = faceapi.tf as any;
+      // Use the graphics card (WebGL) — many times faster than the CPU fallback.
+      try { if (tf.getBackend?.() !== 'webgl') await tf.setBackend?.('webgl'); } catch { /* fall back silently */ }
+      await tf.ready?.();
       await Promise.all([
         faceapi.nets.ssdMobilenetv1.loadFromUri(url),
         faceapi.nets.faceLandmark68Net.loadFromUri(url),
@@ -45,10 +48,36 @@ export async function blobToCanvas(blob: Blob, maxDim = MAX_DIM): Promise<HTMLCa
 const detectorOptions = (minConfidence: number) =>
   new faceapi.SsdMobilenetv1Options({ minConfidence, maxResults: 60 });
 
+export interface ReferenceQuality {
+  level: 'good' | 'fair';
+  tips: string[];
+}
 export interface ReferenceFace {
   descriptor: Float32Array;
   faceCount: number;
   preview: string; // data URL of the cropped face, for display only
+  quality: ReferenceQuality;
+}
+
+/** Brightness (0–255) and sharpness (variance of the Laplacian) of a face crop. */
+function cropStats(c: HTMLCanvasElement) {
+  const size = 112;
+  const t = document.createElement('canvas');
+  t.width = t.height = size;
+  const ctx = t.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(c, 0, 0, size, size);
+  const d = ctx.getImageData(0, 0, size, size).data;
+  const g = new Float32Array(size * size);
+  let sum = 0;
+  for (let i = 0; i < g.length; i++) { g[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]; sum += g[i]; }
+  let lsum = 0, lsq = 0, n = 0;
+  for (let y = 1; y < size - 1; y++) for (let x = 1; x < size - 1; x++) {
+    const i = y * size + x;
+    const l = 4 * g[i] - g[i - 1] - g[i + 1] - g[i - size] - g[i + size];
+    lsum += l; lsq += l * l; n++;
+  }
+  const mean = lsum / n;
+  return { brightness: sum / g.length, sharpness: lsq / n - mean * mean };
 }
 
 export async function extractReference(canvas: HTMLCanvasElement): Promise<ReferenceFace> {
@@ -66,8 +95,8 @@ export async function extractReference(canvas: HTMLCanvasElement): Promise<Refer
   if (Math.min(box.width, box.height) < 60) {
     throw new Error('Your face is too small in this photo. Move closer or crop the photo and try again.');
   }
-  if (main.detection.score < 0.7) {
-    throw new Error('The face is not clear enough. Try a sharper, well-lit, front-facing photo.');
+  if (main.detection.score < 0.6) {
+    throw new Error('The face is not clear enough. Face the camera in good light and try again.');
   }
   const pad = 0.25;
   const c = document.createElement('canvas');
@@ -78,7 +107,29 @@ export async function extractReference(canvas: HTMLCanvasElement): Promise<Refer
   c.width = 160;
   c.height = Math.round((160 * sh) / sw);
   c.getContext('2d')!.drawImage(canvas, sx, sy, sw, sh, 0, 0, c.width, c.height);
-  return { descriptor: main.descriptor, faceCount: results.length, preview: c.toDataURL('image/jpeg', 0.85) };
+  // Quality check — the reference drives every match, so guide the employee to a clear one.
+  const st = cropStats(c);
+  const lm = main.landmarks;
+  const le = lm.getLeftEye(), re = lm.getRightEye(), nose = lm.getNose();
+  const avg = (pts: { x: number }[]) => pts.reduce((a, p) => a + p.x, 0) / pts.length;
+  const eyeMid = (avg(le) + avg(re)) / 2, eyeDist = Math.abs(avg(re) - avg(le)) || 1;
+  const yaw = Math.abs(nose[3].x - eyeMid) / eyeDist; // 0 = facing camera
+  const tips: string[] = [];
+  if (st.brightness < 70) tips.push('Too dark — face a window or light.');
+  if (st.brightness > 210) tips.push('Too bright — avoid direct flash or sunlight.');
+  if (st.sharpness < 40) {
+    if (st.sharpness < 12) throw new Error('The photo is too blurry. Hold the camera steady and try again.');
+    tips.push('A little blurry — hold the camera steady.');
+  }
+  if (yaw > 0.35) tips.push('Turn your face straight to the camera.');
+  if (Math.min(box.width, box.height) < 110) tips.push('Move closer — your face is small in the photo.');
+  if (results.length > 1) tips.push('Use a photo with only you in it.');
+  return {
+    descriptor: main.descriptor,
+    faceCount: results.length,
+    preview: c.toDataURL('image/jpeg', 0.85),
+    quality: { level: tips.length ? 'fair' : 'good', tips },
+  };
 }
 
 export interface FaceObs {
@@ -120,7 +171,7 @@ export async function analysePhoto(canvas: HTMLCanvasElement, thorough = true): 
   };
   add(await detectOn(canvas, 0.3), 0, 0, false);
   // Look closer only where it can help: group shots, small faces, or nothing found at all.
-  const needsCloserLook = dets.length === 0 || dets.length >= 3 || dets.some((d) => Math.max(d.w, d.h) < Math.max(W, H) * 0.06);
+  const needsCloserLook = dets.length === 0 || dets.length >= 6 || dets.some((d) => Math.max(d.w, d.h) < Math.max(W, H) * 0.06);
   if (thorough && needsCloserLook && Math.max(W, H) >= 900) {
     const grids = Math.max(W, H) >= 2400 ? [2, 3] : [2];
     const tileCanvas = document.createElement('canvas');

@@ -14,6 +14,7 @@ export interface PhotoResult {
   photo: PhotoItem;
   faces: FaceObs[];
   error?: string;
+  refined?: boolean; // true once a group photo had its close-up pass
 }
 
 async function fetchBlob(url: string, signal?: AbortSignal): Promise<Blob> {
@@ -22,13 +23,13 @@ async function fetchBlob(url: string, signal?: AbortSignal): Promise<Blob> {
   return res.blob();
 }
 
+type Quality = 'quick' | 'detail';
+
 /**
- * Gets an image good enough for face detection, cheapest first:
- *   1. large thumbnail already returned by the folder scan (up to 1600 px)
- *   2. a freshly issued thumbnail link (old ones expire)
- *   3. the original file (only for browser-decodable formats; HEIC relies on SharePoint thumbnails)
+ * Gets an image for face detection, cheapest first. `quick` uses ~800 px previews (fast to
+ * download and decode); `detail` uses up to 1600 px previews or the original for close-ups.
  */
-async function imageForAnalysis(client: GraphClient | null, p: PhotoItem, signal?: AbortSignal): Promise<Blob> {
+async function imageForAnalysis(client: GraphClient | null, p: PhotoItem, q: Quality, signal?: AbortSignal): Promise<Blob> {
   if (p.file) {
     if (/\.(heic|heif)$/i.test(p.name) && !(await canDecode(p.file))) {
       throw new Error('This browser cannot open HEIC photos. Use Safari, or convert them to JPG.');
@@ -37,8 +38,9 @@ async function imageForAnalysis(client: GraphClient | null, p: PhotoItem, signal
   }
   if (p.apiBase) {
     const id = encodeURIComponent(p.id);
-    for (const u of [`${p.apiBase}/api/thumb/${id}?size=c1600x1600`, `${p.apiBase}/api/thumb/${id}?size=large`]) {
-      try { return await fetchBlob(u, signal); } catch (e) { if ((e as Error).name === 'AbortError') throw e; }
+    const sizes = q === 'quick' ? ['large', 'c1600x1600'] : ['c1600x1600', 'large'];
+    for (const s of sizes) {
+      try { return await fetchBlob(`${p.apiBase}/api/thumb/${id}?size=${s}`, signal); } catch (e) { if ((e as Error).name === 'AbortError') throw e; }
     }
     if (/\.(heic|heif)$/i.test(p.name)) throw new Error('No preview available for this HEIC photo');
     return fetchBlob(`${p.apiBase}/api/file/${id}`, signal);
@@ -66,42 +68,93 @@ async function imageForAnalysis(client: GraphClient | null, p: PhotoItem, signal
   return fetchBlob(await getDownloadUrl(client, p), signal);
 }
 
-/**
- * Batch pipeline: downloads up to `prefetch` images ahead while faces are analysed one at a
- * time (the model uses the GPU, so analysing in parallel would not be faster).
- */
-export async function runFaceSearch(
-  client: GraphClient | null,
-  photos: PhotoItem[],
-  onResult: (r: PhotoResult, index: number) => void,
+/** A photo deserves a close-up pass when it has small faces, is a crowd, or showed no face. */
+export function needsCloseUp(faces: FaceObs[], minRelFace = 0.06): boolean {
+  if (faces.length === 0 || faces.length >= 6) return true; // nothing found, or a crowd
+  return faces.some((f) => Math.max(f.box.width, f.box.height) < minRelFace);
+}
+
+async function pipeline(
+  items: PhotoItem[],
+  load: (p: PhotoItem) => Promise<Blob>,
+  work: (p: PhotoItem, blob: Blob) => Promise<void>,
+  onError: (p: PhotoItem, e: Error) => void,
+  prefetch: number,
   signal?: AbortSignal,
-  prefetch = 4,
-  thorough = true,
-): Promise<void> {
+) {
   const pending = new Map<number, Promise<Blob>>();
-  let nextToFetch = 0;
+  let next = 0;
   const fill = () => {
-    while (nextToFetch < photos.length && pending.size < prefetch) {
-      const i = nextToFetch++;
-      const pr = imageForAnalysis(client, photos[i], signal);
-      pr.catch(() => {}); // handled when awaited
+    while (next < items.length && pending.size < prefetch) {
+      const i = next++;
+      const pr = load(items[i]);
+      pr.catch(() => {});
       pending.set(i, pr);
     }
   };
-  for (let i = 0; i < photos.length; i++) {
+  for (let i = 0; i < items.length; i++) {
     if (signal?.aborted) throw new DOMException('Search cancelled', 'AbortError');
     fill();
     const pr = pending.get(i)!;
     pending.delete(i);
     try {
-      const blob = await pr;
-      const canvas = await blobToCanvas(blob, thorough ? 2400 : 1600);
-      const faces = await analysePhoto(canvas, thorough);
-      canvas.width = canvas.height = 0; // free memory
-      onResult({ photo: photos[i], faces }, i);
+      await work(items[i], await pr);
     } catch (e) {
       if ((e as Error).name === 'AbortError') throw e;
-      onResult({ photo: photos[i], faces: [], error: (e as Error).message }, i);
+      onError(items[i], e as Error);
     }
   }
+}
+
+export interface SearchOptions {
+  thorough?: boolean; // run the group-photo close-up pass
+  onPhase?: (phase: 'quick' | 'refine', total: number) => void;
+}
+
+/**
+ * Two-phase search, built for folders with thousands of photos:
+ *   1. Quick scan of every photo at ~1024 px (one detector pass, previews downloaded 8 ahead).
+ *      Results appear while it runs.
+ *   2. Close-up pass only for photos that need it — group shots, small faces, or no face found —
+ *      at up to 2400 px with overlapping tiles. Everything else is already done.
+ */
+export async function runFaceSearch(
+  client: GraphClient | null,
+  photos: PhotoItem[],
+  onResult: (r: PhotoResult, phase: 'quick' | 'refine') => void,
+  signal?: AbortSignal,
+  opts: SearchOptions = {},
+): Promise<void> {
+  const { thorough = true, onPhase } = opts;
+  const needDetail: PhotoItem[] = [];
+  onPhase?.('quick', photos.length);
+  await pipeline(
+    photos,
+    (p) => imageForAnalysis(client, p, 'quick', signal),
+    async (p, blob) => {
+      const canvas = await blobToCanvas(blob, 1024);
+      const faces = await analysePhoto(canvas, false);
+      canvas.width = canvas.height = 0;
+      onResult({ photo: p, faces }, 'quick');
+      if (thorough && needsCloseUp(faces)) needDetail.push(p);
+    },
+    (p, e) => onResult({ photo: p, faces: [], error: e.message }, 'quick'),
+    8,
+    signal,
+  );
+  if (!thorough || !needDetail.length) return;
+  onPhase?.('refine', needDetail.length);
+  await pipeline(
+    needDetail,
+    (p) => imageForAnalysis(client, p, 'detail', signal),
+    async (p, blob) => {
+      const canvas = await blobToCanvas(blob, 2400);
+      const faces = await analysePhoto(canvas, true);
+      canvas.width = canvas.height = 0;
+      onResult({ photo: p, faces, refined: true }, 'refine');
+    },
+    () => { /* keep the quick-scan result */ },
+    4,
+    signal,
+  );
 }

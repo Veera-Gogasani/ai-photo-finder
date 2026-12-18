@@ -120,7 +120,7 @@ export default function CameraModal({ onCapture, onClose }: Props) {
             {countdown !== null && <div className="camera-count">{countdown}</div>}
           </div>
         )}
-        <p className="hint">Face the camera, remove sunglasses, and make sure your face is well lit.</p>
+        <p className="hint">Fit your face inside the oval, look straight at the camera, face a light source, and remove sunglasses or a mask. Tip: use <b>Auto-capture</b> so the photo isn't shaky.</p>
         <div className="modal-actions">
           {!error && (
             <>

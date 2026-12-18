@@ -60,9 +60,10 @@ export default function App() {
 
   const [searching, setSearching] = useState(false);
   const [searchDone, setSearchDone] = useState(false);
+  const [phaseInfo, setPhaseInfo] = useState<{ phase: 'quick' | 'refine'; total: number; done: number } | null>(null);
+  const [startedAt, setStartedAt] = useState(0);
   const [results, setResults] = useState<Map<string, Result>>(new Map());
   const [processed, setProcessed] = useState(0);
-  const [facesDetected, setFacesDetected] = useState(0);
   const [preset, setPreset] = useState<Preset>('balanced');
   const [filter, setFilter] = useState<'all' | MatchBand | 'p70' | 'p90'>('all');
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -172,7 +173,7 @@ export default function App() {
     setResults(new Map());
     setSelected(new Set());
     setProcessed(0);
-    setFacesDetected(0);
+   
     setSearchDone(false);
     setPhase('connected');
   };
@@ -189,7 +190,7 @@ export default function App() {
       setPhotos(r.photos);
       setCrawl({ foldersScanned: r.index.folders, foldersQueued: 0, photosFound: r.photos.length, currentFolder: '' });
       setIndexing(false);
-      setResults(new Map()); setSelected(new Set()); setProcessed(0); setFacesDetected(0); setSearchDone(false);
+      setResults(new Map()); setSelected(new Set()); setProcessed(0); setSearchDone(false);
       setPhase('connected');
       setCloudState('idle');
     } catch {
@@ -238,39 +239,54 @@ export default function App() {
     setResults(new Map());
     setSelected(new Set());
     setProcessed(0);
-    setFacesDetected(0);
+   
     setSearchDone(false);
     setToast('Your face data has been cleared from this device.');
   };
 
   // ---------- search ----------
-  const startSearch = async () => {
+  /**
+   * Scans only photos not analysed yet (or that failed), unless `rescan` is set. Adding more
+   * reference photos or answering Me / Not me never needs a new scan — results re-rank instantly.
+   */
+  const startSearch = async (rescan = false) => {
     if (!reference || !photos.length) return;
+    const todo = rescan ? photos : photos.filter((p) => !results.get(p.id) || results.get(p.id)!.error);
+    if (!todo.length) { setToast('All photos are already scanned — results update instantly as you add photos or answer Me / Not me.'); return; }
     const ac = new AbortController();
     abortRef.current = ac;
     setSearching(true);
     setSearchDone(false);
-    setResults(new Map());
-    setSelected(new Set());
-    setProcessed(0);
-    setFacesDetected(0);
-    setConfirmed(new Map());
-    setRejected(new Map());
+    setStartedAt(Date.now());
+    if (rescan) {
+      setResults(new Map());
+      setSelected(new Set());
+      setProcessed(0);
+     
+      setConfirmed(new Map());
+      setRejected(new Map());
+    } else {
+      setProcessed(photos.length - todo.length);
+    }
     try {
-      await runFaceSearch(source === 'sharepoint' ? clientRef.current : null, photos, (r) => {
-        setProcessed((n) => n + 1);
-        setFacesDetected((n) => n + r.faces.length);
-        setResults((prev) => new Map(prev).set(r.photo.id, { faces: r.faces, error: r.error }));
-      }, ac.signal, 4, thorough);
+      await runFaceSearch(source === 'sharepoint' ? clientRef.current : null, todo, (r, phase) => {
+        if (phase === 'quick') setProcessed((n) => n + 1);
+        setPhaseInfo((pi) => (pi ? { ...pi, done: pi.done + 1 } : pi));
+        setResults((prev) => {
+          return new Map(prev).set(r.photo.id, { faces: r.faces, error: r.error });
+        });
+      }, ac.signal, { thorough, onPhase: (phase, total) => setPhaseInfo({ phase, total, done: 0 }) });
       setSearchDone(true);
     } catch (e) {
       if ((e as Error).name !== 'AbortError') setToast((e as Error).message);
     } finally {
       setSearching(false);
+      setPhaseInfo(null);
     }
   };
 
   // ---------- derived ----------
+  const facesDetected = useMemo(() => { let n = 0; results.forEach((r) => (n += r.faces.length)); return n; }, [results]);
   const sens = SENSITIVITY_PRESETS[preset];
   const photoById = useMemo(() => new Map(photos.map((p) => [p.id, p])), [photos]);
   // Everything known about the person: reference photos + faces confirmed as "Me".
@@ -388,6 +404,15 @@ export default function App() {
 
   const connected = phase === 'connected';
   const progressPct = photos.length ? Math.round((processed / photos.length) * 100) : 0;
+  const refinePct = phaseInfo?.phase === 'refine' && phaseInfo.total ? Math.round((phaseInfo.done / phaseInfo.total) * 100) : 0;
+  const eta = (() => {
+    if (!searching || !phaseInfo || phaseInfo.done < 5) return '';
+    const elapsed = (Date.now() - startedAt) / 1000;
+    const remaining = phaseInfo.phase === 'quick' ? photos.length - processed : phaseInfo.total - phaseInfo.done;
+    const perItem = elapsed / Math.max(1, phaseInfo.phase === 'quick' ? phaseInfo.done : phaseInfo.done + photos.length);
+    const secs = Math.round(remaining * perItem);
+    return secs > 90 ? ` · about ${Math.round(secs / 60)} min left` : secs > 0 ? ` · about ${secs}s left` : '';
+  })();
 
   return (
     <div className="app">
@@ -441,7 +466,7 @@ export default function App() {
                         : `${photos.length.toLocaleString()} photo(s) in ${crawl?.foldersScanned ?? 1} folder(s)`}
                     </p>
                     {indexing && <div className="bar"><span className="bar-indeterminate" /></div>}
-                    <button className="link small" onClick={() => { setPhase('signedOut'); setSource(null); setPhotos([]); setFolder(null); setResults(new Map()); setSelected(new Set()); setProcessed(0); setFacesDetected(0); setSearchDone(false); }}>Change photo source</button>
+                    <button className="link small" onClick={() => { setPhase('signedOut'); setSource(null); setPhotos([]); setFolder(null); setResults(new Map()); setSelected(new Set()); setProcessed(0); setSearchDone(false); }}>Change photo source</button>
                   </>
                 ) : (
                   <>
@@ -547,11 +572,28 @@ export default function App() {
                     <div className="status ok">● {references.length} reference photo{references.length > 1 ? 's' : ''}</div>
                   </div>
                 )}
+                {references.length > 0 && (() => {
+                  const last = references[references.length - 1].quality;
+                  return last.level === 'good'
+                    ? <div className="quality good">✓ Great photo — clear, well lit and facing the camera.</div>
+                    : <div className="quality fair"><b>Usable, but it could be better:</b><ul>{last.tips.map((t) => <li key={t}>{t}</li>)}</ul>Retake it, or add another photo for better accuracy.</div>;
+                })()}
                 {references.length < 3 && (
                   <>
-                    <p className="muted">{references.length === 0
-                      ? 'A clear, front-facing photo of just you works best.'
-                      : 'Optional: add 1–2 more photos (different angle, with/without glasses) for better accuracy.'}</p>
+                    {references.length === 0 ? (
+                      <div className="tips">
+                        <div className="tips-title">For the best results</div>
+                        <ul>
+                          <li>☀️ Face a window or light — no strong shadows</li>
+                          <li>🙂 Look straight at the camera, face filling the oval</li>
+                          <li>🕶️ Remove sunglasses, mask or cap</li>
+                          <li>👤 Only you in the photo</li>
+                          <li>📸 Tip: add 2–3 photos (front, slight left, slight right)</li>
+                        </ul>
+                      </div>
+                    ) : (
+                      <p className="muted">Optional: add {3 - references.length} more photo{3 - references.length > 1 ? 's' : ''} — a slightly different angle, or with/without glasses — to find more of your photos.</p>
+                    )}
                     <div className="btn-row">
                       <button className="btn btn-outline" disabled={!connected || refBusy} onClick={() => fileRef.current?.click()}>Upload Reference Photo</button>
                       <button className="btn btn-outline" disabled={!connected || refBusy} onClick={takeSelfie}>Take a Selfie</button>
@@ -573,21 +615,31 @@ export default function App() {
                   {searching ? (
                     <button className="btn btn-outline" onClick={() => abortRef.current?.abort()}>Stop search</button>
                   ) : (
-                    <button className="btn btn-primary btn-lg" disabled={!reference || indexing || !photos.length} onClick={startSearch}>
-                      {searchDone ? 'Search again' : 'Start Face Search'}
+                    <button className="btn btn-primary btn-lg" disabled={!reference || indexing || !photos.length} onClick={() => startSearch(false)}>
+                      {searchDone ? (results.size < photos.length ? 'Scan new photos' : '✓ All photos scanned') : 'Start Face Search'}
                     </button>
                   )}
                 </div>
                 {indexing && reference && <p className="muted small">Waiting for the folder index to finish…</p>}
                 <label className="toggle-row small">
                   <input type="checkbox" checked={thorough} onChange={(e) => setThorough(e.target.checked)} disabled={searching} />
-                  <span><b>Group-photo mode</b> — looks closer to find small faces in crowds (slower)</span>
+                  <span><b>Group-photo mode</b> — after the quick scan, takes a closer look only at group photos to find small faces</span>
                 </label>
                 <p className="muted small">Your photo is compared with event photos on this device only. Face data is not uploaded or saved.</p>
                 {(searching || searchDone) && (
                   <>
                     <div className="bar"><span style={{ width: `${progressPct}%` }} /></div>
-                    <p className="muted small">{processed.toLocaleString()} of {photos.length.toLocaleString()} photos analysed ({progressPct}%)</p>
+                    <p className="muted small">
+                      <b>Quick scan:</b> {processed.toLocaleString()} of {photos.length.toLocaleString()} photos ({progressPct}%){phaseInfo?.phase === 'quick' ? eta : ''}
+                    </p>
+                    {phaseInfo?.phase === 'refine' && (
+                      <>
+                        <div className="bar"><span style={{ width: `${refinePct}%` }} /></div>
+                        <p className="muted small"><b>Group-photo close-ups:</b> {phaseInfo.done} of {phaseInfo.total}{eta} — matches keep appearing below</p>
+                      </>
+                    )}
+                    {searching && <p className="muted small">💡 You can review and download matches while the scan continues.</p>}
+                    {searchDone && !searching && <button className="link small" onClick={() => startSearch(true)}>Re-scan all photos</button>}
                   </>
                 )}
               </div>
