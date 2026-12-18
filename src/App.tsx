@@ -47,7 +47,6 @@ export default function App() {
   const [refBusy, setRefBusy] = useState(false);
   const [refError, setRefError] = useState('');
   const [camera, setCamera] = useState(false);
-  const [consent, setConsent] = useState(false);
 
   const [searching, setSearching] = useState(false);
   const [searchDone, setSearchDone] = useState(false);
@@ -505,20 +504,17 @@ export default function App() {
               <div className={`card step ${searchDone ? 'done' : ''} ${!reference || !connected ? 'locked' : ''}`}>
                 <div className="step-no">3</div>
                 <h3>Search all folders</h3>
-                <label className="consent">
-                  <input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} />
-                  <span>I agree to my photo being compared with event photos on this device. Face data is not uploaded or saved.</span>
-                </label>
                 <div className="btn-row">
                   {searching ? (
                     <button className="btn btn-outline" onClick={() => abortRef.current?.abort()}>Stop search</button>
                   ) : (
-                    <button className="btn btn-primary btn-lg" disabled={!reference || !consent || indexing || !photos.length} onClick={startSearch}>
+                    <button className="btn btn-primary btn-lg" disabled={!reference || indexing || !photos.length} onClick={startSearch}>
                       {searchDone ? 'Search again' : 'Start Face Search'}
                     </button>
                   )}
                 </div>
                 {indexing && reference && <p className="muted small">Waiting for the folder index to finish…</p>}
+                <p className="muted small">Your photo is compared with event photos on this device only. Face data is not uploaded or saved.</p>
                 {(searching || searchDone) && (
                   <>
                     <div className="bar"><span style={{ width: `${progressPct}%` }} /></div>
