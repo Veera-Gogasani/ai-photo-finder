@@ -750,10 +750,10 @@ export default function App() {
         )}
       </main>
 
-      {source === 'cloud' && photos.length > 0 && <MomentsStrip photos={photos} title={folder?.name ?? 'VYBE 2026'} />}
-      <div className="footer-banner">
-        <img src={`${import.meta.env.BASE_URL}footer-banner.jpg`} alt="" loading="lazy" />
-      </div>
+      <footer className="moments footer-banner" aria-label="Group pics example">
+        <div className="moments-title">📸 Group pics Example</div>
+        <img src={`${import.meta.env.BASE_URL}footer-banner.jpg`} alt="Group pics example" loading="lazy" />
+      </footer>
 
       {camera && <CameraModal onCapture={handleReference} onClose={() => setCamera(false)} />}
       {preview && (
@@ -914,21 +914,3 @@ function PreviewModal(props: { photo: PhotoItem; result?: Result; sens: typeof S
   );
 }
 
-/** Footer collage of event photos from the shared folder (same look as a photo strip). */
-function MomentsStrip({ photos, title }: { photos: PhotoItem[]; title: string }) {
-  const pick = useMemo(() => {
-    if (photos.length <= 6) return photos;
-    const step = photos.length / 6; // spread across folders instead of the first six
-    return Array.from({ length: 6 }, (_, i) => photos[Math.floor(i * step)]);
-  }, [photos]);
-  return (
-    <footer className="moments" aria-label={`${title} moments`}>
-      <div className="moments-title">📸 {title} moments</div>
-      <div className="moments-strip">
-        {pick.map((p) => (
-          <img key={p.id} src={p.thumbLarge?.url ?? p.thumbSmall?.url ?? ''} alt="" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
-        ))}
-      </div>
-    </footer>
-  );
-}
