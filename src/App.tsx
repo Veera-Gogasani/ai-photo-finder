@@ -751,6 +751,9 @@ export default function App() {
       </main>
 
       {source === 'cloud' && photos.length > 0 && <MomentsStrip photos={photos} title={folder?.name ?? 'VYBE 2026'} />}
+      <div className="footer-banner">
+        <img src={`${import.meta.env.BASE_URL}footer-banner.jpg`} alt="" loading="lazy" />
+      </div>
 
       {camera && <CameraModal onCapture={handleReference} onClose={() => setCamera(false)} />}
       {preview && (

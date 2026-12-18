@@ -235,3 +235,5 @@ h3 { font-size: 17px; }
 .quality.good { background: #e8f7ee; color: #0d6b36; border: 1px solid #b9e4c9; }
 .quality.fair { background: #fff6e5; color: #7a4d00; border: 1px solid #f5dca8; }
 .quality ul { margin: 4px 0; padding-left: 18px; }
+.footer-banner { background: var(--navy-900); padding: 0 clamp(12px, 3vw, 40px) 22px; }
+.footer-banner img { display: block; width: 100%; max-width: 1240px; margin: 0 auto; border-radius: 8px; height: auto; }
