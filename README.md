@@ -51,6 +51,7 @@ npm run build          # production build in dist/
 | `VITE_ENTRA_CLIENT_ID` | `ENTRA_CLIENT_ID` | ✅ | Application (client) ID of the SPA registration |
 | `VITE_SHAREPOINT_FOLDER_URL` | `SHAREPOINT_FOLDER_URL` | ✅ | Link to the root photo folder (sharing link, OneDrive "shared" view, `AllItems.aspx?id=` view, or direct folder URL) |
 | `VITE_REDIRECT_URI` | `REDIRECT_URI` | – | Defaults to the app's own URL |
+| `VITE_PHOTO_FOLDER_LINK` | `PHOTO_FOLDER_LINK` | – | Public folder link shown as **Open the photo folder** for the downloaded-folder option |
 | `VITE_APP_NAME` | `APP_NAME` | – | Display name |
 | `VITE_BASE_PATH` | – | – | Sub-path when hosted at e.g. `/ai-photo-finder/` |
 

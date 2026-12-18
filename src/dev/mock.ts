@@ -18,6 +18,7 @@ export const mockConfig: AppConfig = {
   sharePointFolderUrl: 'https://contoso-my.sharepoint.com/shared?listurl=https%3A%2F%2Fcontoso-my.sharepoint.com%2Fpersonal%2Fowner_contoso_com%2FDocuments&id=%2Fpersonal%2Fowner_contoso_com%2FDocuments%2FVYBE%202026',
   redirectUri: window.location.origin,
   appName: 'AI Photo Finder (demo data)',
+  photoFolderLink: 'https://example.com/photos',
 };
 export const mockAccount = { name: 'Demo Employee', username: 'demo@contoso.com', homeAccountId: 'x', environment: 'x', tenantId: 'x', localAccountId: 'x' };
 

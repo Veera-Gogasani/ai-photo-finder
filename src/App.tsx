@@ -339,9 +339,14 @@ export default function App() {
                     {authError && <div className="alert alert-warn">{authError}</div>}
                     <div className="or"><span>or</span></div>
                     <p className="muted small">
-                      <b>Use a downloaded folder</b> — in OneDrive open <b>{folder?.name ?? 'VYBE 2026'}</b>, click <b>Download</b>, unzip it, then pick the folder here.
+                      <b>Use a downloaded folder</b> — {cfg?.photoFolderLink ? <>click <b>Open the photo folder</b></> : <>in OneDrive open <b>{folder?.name ?? 'VYBE 2026'}</b></>}, click <b>Download</b>, unzip it, then click <b>Browse folder</b> and pick it.
                       Photos stay on your device; nothing is uploaded.
                     </p>
+                    {cfg?.photoFolderLink && (
+                      <a className="btn btn-primary btn-lg" href={cfg.photoFolderLink} target="_blank" rel="noreferrer" style={{ marginBottom: 8 }}>
+                        Open the photo folder ↗
+                      </a>
+                    )}
                     <div className="btn-row">
                       <button className="btn btn-outline" onClick={() => folderInputRef.current?.click()}>Browse folder</button>
                       <button className="btn btn-outline" onClick={() => filesInputRef.current?.click()}>Select photos</button>

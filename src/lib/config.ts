@@ -15,6 +15,8 @@ export interface AppConfig {
   sharePointFolderUrl: string;
   redirectUri: string;
   appName: string;
+  /** Optional public link to the photo folder (e.g. OneDrive "Anyone with the link") for the download step. */
+  photoFolderLink: string;
 }
 
 let cached: AppConfig | null = null;
@@ -27,6 +29,7 @@ function fromEnv(): Partial<AppConfig> {
     sharePointFolderUrl: env.VITE_SHAREPOINT_FOLDER_URL,
     redirectUri: env.VITE_REDIRECT_URI,
     appName: env.VITE_APP_NAME,
+    photoFolderLink: env.VITE_PHOTO_FOLDER_LINK,
   };
 }
 
@@ -55,6 +58,7 @@ export async function loadConfig(): Promise<AppConfig> {
     sharePointFolderUrl: merged.sharePointFolderUrl ?? '',
     redirectUri: merged.redirectUri ?? defaultRedirect,
     appName: merged.appName ?? 'AI Photo Finder',
+    photoFolderLink: merged.photoFolderLink ?? '',
   };
   return cached;
 }
