@@ -16,14 +16,16 @@ function saveBlob(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(a.href), 30_000);
 }
 
-export async function fetchOriginal(client: GraphClient, p: PhotoItem, signal?: AbortSignal): Promise<Blob> {
+export async function fetchOriginal(client: GraphClient | null, p: PhotoItem, signal?: AbortSignal): Promise<Blob> {
+  if (p.file) return p.file; // already on this device — exact original bytes
+  if (!client) throw new Error('Not connected to SharePoint');
   const url = await getDownloadUrl(client, p);
   const res = await fetch(url, { signal });
   if (!res.ok) throw new Error(`Could not download ${p.name} (${res.status})`);
   return res.blob();
 }
 
-export async function downloadOne(client: GraphClient, p: PhotoItem): Promise<void> {
+export async function downloadOne(client: GraphClient | null, p: PhotoItem): Promise<void> {
   saveBlob(await fetchOriginal(client, p), p.name);
 }
 
@@ -42,7 +44,7 @@ export function zipPathFor(p: PhotoItem, used: Set<string>): string {
 }
 
 export async function downloadZip(
-  client: GraphClient,
+  client: GraphClient | null,
   photos: PhotoItem[],
   onProgress: (done: number, total: number) => void,
   signal?: AbortSignal,

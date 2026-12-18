@@ -8,6 +8,7 @@ import { bestHit, classify, similarityPercent, SENSITIVITY_PRESETS, type FaceHit
 import { runFaceSearch } from './lib/search';
 import { downloadOne, downloadZip } from './lib/download';
 import CameraModal from './components/CameraModal';
+import { photosFromFiles, countFolders } from './lib/localFolder';
 
 type Phase = 'loading' | 'setup' | 'signedOut' | 'connecting' | 'connected' | 'denied' | 'error';
 type Preset = keyof typeof SENSITIVITY_PRESETS;
@@ -27,6 +28,10 @@ export default function App() {
   const [photos, setPhotos] = useState<PhotoItem[]>([]);
   const [crawl, setCrawl] = useState<CrawlProgress | null>(null);
   const [indexing, setIndexing] = useState(false);
+  const [source, setSource] = useState<'sharepoint' | 'local' | null>(null);
+  const [authError, setAuthError] = useState('');
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const filesInputRef = useRef<HTMLInputElement>(null);
 
   const [reference, setReference] = useState<ReferenceFace | null>(null);
   const [refBusy, setRefBusy] = useState(false);
@@ -62,15 +67,19 @@ export default function App() {
       const c = await loadConfig();
       setCfg(c);
       if (missingConfig(c).length) return setPhase('setup');
+      clientRef.current = new GraphClient(auth.getGraphToken);
       try {
         const acc = await auth.initAuth(c);
-        clientRef.current = new GraphClient(auth.getGraphToken);
         setAccount(acc);
-        setPhase('signedOut');
       } catch (e) {
-        setMessage(`Sign-in could not start: ${(e as Error).message}`);
-        setPhase('error');
+        const msg = (e as Error).message || '';
+        setAuthError(
+          /access_denied|consent|AADSTS65001|AADSTS90094/i.test(msg)
+            ? 'Microsoft 365 sign-in for this app needs one-time approval from your IT team. Until then, use a downloaded folder below.'
+            : `Sign-in did not complete: ${msg}`,
+        );
       }
+      setPhase('signedOut');
     })();
     loadFaceModels().catch(() => {}); // warm up in background
   }, []);
@@ -80,6 +89,8 @@ export default function App() {
     if (!cfg || !clientRef.current) return;
     if (!account) return auth.signIn();
     setPhase('connecting');
+    setAuthError('');
+    setSource('sharepoint');
     setMessage('Checking your access to the event photo folder…');
     try {
       const f = await resolveFolder(clientRef.current, cfg.sharePointFolderUrl);
@@ -105,9 +116,34 @@ export default function App() {
     }
   }, [cfg, account]);
 
+  const handleLocalFiles = (files: FileList | null) => {
+    if (!files || !files.length) return;
+    abortRef.current?.abort();
+    const list = photosFromFiles(files);
+    if (!list.length) {
+      setToast('No JPG, PNG, WEBP or HEIC photos were found in what you selected.');
+      return;
+    }
+    setSource('local');
+    setFolder({ driveId: 'local', itemId: 'local', name: list[0].folderPath.split('/')[0] || 'Selected photos' });
+    setPhotos(list);
+    setCrawl({ foldersScanned: countFolders(list), foldersQueued: 0, photosFound: list.length, currentFolder: '' });
+    setIndexing(false);
+    setResults(new Map());
+    setSelected(new Set());
+    setProcessed(0);
+    setFacesDetected(0);
+    setSearchDone(false);
+    setPhase('connected');
+  };
+
   // Auto-connect right after returning from Microsoft sign-in.
+  const autoTried = useRef(false);
   useEffect(() => {
-    if (phase === 'signedOut' && account && !MOCK) connect();
+    if (phase === 'signedOut' && account && !MOCK && !autoTried.current) {
+      autoTried.current = true;
+      connect();
+    }
   }, [phase, account, connect]);
 
   // ---------- reference photo ----------
@@ -141,7 +177,7 @@ export default function App() {
 
   // ---------- search ----------
   const startSearch = async () => {
-    if (!reference || !clientRef.current || !photos.length) return;
+    if (!reference || !photos.length) return;
     const ac = new AbortController();
     abortRef.current = ac;
     setSearching(true);
@@ -151,7 +187,7 @@ export default function App() {
     setProcessed(0);
     setFacesDetected(0);
     try {
-      await runFaceSearch(clientRef.current, photos, reference.descriptor, (r) => {
+      await runFaceSearch(source === 'local' ? null : clientRef.current, photos, reference.descriptor, (r) => {
         setProcessed((n) => n + 1);
         setFacesDetected((n) => n + r.hits.length);
         setResults((prev) => new Map(prev).set(r.photo.id, { hits: r.hits, best: bestHit(r.hits), error: r.error }));
@@ -202,7 +238,7 @@ export default function App() {
     });
 
   const doZip = async () => {
-    if (!clientRef.current || !selected.size) return;
+    if (!selected.size) return;
     const list = matches.filter((m) => selected.has(m.photo.id)).map((m) => m.photo);
     setZipState({ done: 0, total: list.length });
     try {
@@ -216,7 +252,6 @@ export default function App() {
   };
 
   const doOne = async (p: PhotoItem) => {
-    if (!clientRef.current) return;
     setToast(`Downloading ${p.name}…`);
     try {
       await downloadOne(clientRef.current, p);
@@ -278,16 +313,17 @@ export default function App() {
               {/* Step 1 */}
               <div className={`card step ${connected ? 'done' : ''}`}>
                 <div className="step-no">1</div>
-                <h3>Connect to SharePoint</h3>
+                <h3>Choose your photos</h3>
                 {connected ? (
                   <>
-                    <div className="status ok">● Connected to <b>{folder?.name}</b></div>
+                    <div className="status ok">● {source === 'local' ? 'Using photos from this device:' : 'Connected to'} <b>{folder?.name}</b></div>
                     <p className="muted">
                       {indexing
                         ? `Indexing folders… ${crawl?.foldersScanned ?? 0} folder(s) scanned, ${photos.length} photo(s) found`
                         : `${photos.length.toLocaleString()} photo(s) in ${crawl?.foldersScanned ?? 1} folder(s)`}
                     </p>
                     {indexing && <div className="bar"><span className="bar-indeterminate" /></div>}
+                    <button className="link small" onClick={() => { setPhase('signedOut'); setSource(null); setPhotos([]); setFolder(null); setResults(new Map()); setSelected(new Set()); setProcessed(0); setFacesDetected(0); setSearchDone(false); }}>Change photo source</button>
                   </>
                 ) : (
                   <>
@@ -296,10 +332,25 @@ export default function App() {
                       {phase === 'connecting' ? 'Connecting…' : 'Connect to Company SharePoint'}
                     </button>
                     {phase === 'connecting' && <p className="muted small">{message}</p>}
+                    {authError && <div className="alert alert-warn">{authError}</div>}
+                    <div className="or"><span>or</span></div>
+                    <p className="muted small">
+                      <b>Use a downloaded folder</b> — in OneDrive open <b>{folder?.name ?? 'VYBE 2026'}</b>, click <b>Download</b>, unzip it, then pick the folder here.
+                      Photos stay on your device; nothing is uploaded.
+                    </p>
+                    <div className="btn-row">
+                      <button className="btn btn-outline" onClick={() => folderInputRef.current?.click()}>Browse folder</button>
+                      <button className="btn btn-outline" onClick={() => filesInputRef.current?.click()}>Select photos</button>
+                    </div>
+                    <input ref={folderInputRef} type="file" hidden multiple
+                      {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+                      onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />
+                    <input ref={filesInputRef} type="file" hidden multiple accept="image/*,.heic,.heif"
+                      onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />
                   </>
                 )}
-                {phase === 'denied' && <div className="alert alert-error"><b>Access denied.</b> {message}</div>}
-                {phase === 'error' && <div className="alert alert-error">{message}</div>}
+                {phase === 'denied' && <div className="alert alert-error"><b>Access denied.</b> {message} <button className="link" onClick={() => setPhase('signedOut')}>Use a downloaded folder instead</button></div>}
+                {phase === 'error' && <div className="alert alert-error">{message} <button className="link" onClick={() => setPhase('signedOut')}>Try again or use a downloaded folder</button></div>}
               </div>
 
               {/* Step 2 */}
@@ -439,9 +490,15 @@ function Stat({ label, value, sub }: { label: string; value: number; sub?: strin
 function useThumb(photo: PhotoItem, client: GraphClient | null, large = false) {
   const initial = (large ? photo.thumbLarge?.url : photo.thumbSmall?.url) ?? photo.thumbSmall?.url ?? '';
   const [src, setSrc] = useState(initial);
+  useEffect(() => {
+    if (!photo.file) return;
+    const url = URL.createObjectURL(photo.file);
+    setSrc(url);
+    return () => URL.revokeObjectURL(url);
+  }, [photo.file]);
   const retried = useRef(false);
   const onError = async () => {
-    if (retried.current || !client) return;
+    if (retried.current || !client || photo.file) return;
     retried.current = true;
     const t = await refreshThumb(client, photo).catch(() => undefined);
     if (t?.url) setSrc(t.url);
@@ -502,8 +559,8 @@ function PreviewModal(props: { photo: PhotoItem; result?: Result; sens: typeof S
         </div>
         <div className="modal-actions">
           <label className="consent"><input type="checkbox" checked={props.checked} onChange={props.onToggle} /> <span>Select this photo</span></label>
-          <button className="btn btn-primary" onClick={props.onDownload}>Download original</button>
-          {photo.webUrl && <a className="btn btn-ghost" href={photo.webUrl} target="_blank" rel="noreferrer">Open in SharePoint</a>}
+          <button className="btn btn-primary" onClick={props.onDownload}>{photo.file ? 'Save copy' : 'Download original'}</button>
+          {photo.webUrl && !photo.file && <a className="btn btn-ghost" href={photo.webUrl} target="_blank" rel="noreferrer">Open in SharePoint</a>}
         </div>
       </div>
     </div>

@@ -2,6 +2,15 @@ import { GraphClient, refreshThumb, getDownloadUrl, type PhotoItem } from './gra
 import { analysePhoto, blobToCanvas } from './face';
 import type { FaceHit } from './matching';
 
+async function canDecode(blob: Blob): Promise<boolean> {
+  try {
+    (await createImageBitmap(blob)).close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface PhotoResult {
   photo: PhotoItem;
   hits: FaceHit[];
@@ -20,7 +29,14 @@ async function fetchBlob(url: string, signal?: AbortSignal): Promise<Blob> {
  *   2. a freshly issued thumbnail link (old ones expire)
  *   3. the original file (only for browser-decodable formats; HEIC relies on SharePoint thumbnails)
  */
-async function imageForAnalysis(client: GraphClient, p: PhotoItem, signal?: AbortSignal): Promise<Blob> {
+async function imageForAnalysis(client: GraphClient | null, p: PhotoItem, signal?: AbortSignal): Promise<Blob> {
+  if (p.file) {
+    if (/\.(heic|heif)$/i.test(p.name) && !(await canDecode(p.file))) {
+      throw new Error('This browser cannot open HEIC photos. Use Safari, or convert them to JPG.');
+    }
+    return p.file;
+  }
+  if (!client) throw new Error('Not connected to SharePoint');
   if (p.thumbLarge?.url) {
     try {
       return await fetchBlob(p.thumbLarge.url, signal);
@@ -48,7 +64,7 @@ async function imageForAnalysis(client: GraphClient, p: PhotoItem, signal?: Abor
  * time (the model uses the GPU, so analysing in parallel would not be faster).
  */
 export async function runFaceSearch(
-  client: GraphClient,
+  client: GraphClient | null,
   photos: PhotoItem[],
   reference: Float32Array,
   onResult: (r: PhotoResult, index: number) => void,

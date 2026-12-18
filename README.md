@@ -10,6 +10,7 @@ Employees sign in with their company **Microsoft 365** account, upload a referen
 |---|---|
 | Sign-in | Official Microsoft 365 sign-in page (Microsoft Entra ID, OAuth 2.0 auth-code flow with PKCE). The app never sees passwords and has **no client secret**. |
 | Permissions | Read-only, **delegated** Microsoft Graph permissions (`User.Read`, `Files.Read.All`, `Sites.Read.All`). Graph only returns what the signed-in employee can already open. SharePoint permissions are never bypassed, and a clear *Access denied* message is shown when access is missing. |
+| Downloaded-folder mode | If Microsoft 365 sign-in isn't approved yet, employees can download the folder from OneDrive and pick it with **Browse folder** or **Select photos**. Photos are read on their device and never uploaded. |
 | Folder scanning | Resolves the configured folder link, then walks the root folder and **every nested sub-folder**, following each `@odata.nextLink` page. It retries throttled requests (429/503) using `Retry-After`. Folder paths and file names are kept as they are, and nothing is modified or deleted. |
 | Formats | JPG, JPEG, PNG, WEBP, HEIC/HEIF. HEIC photos are analysed using SharePoint's own JPEG previews. |
 | Efficiency | Uses SharePoint thumbnails (up to 1600 px) for the gallery and for face detection. Originals are downloaded only when the employee downloads them. |

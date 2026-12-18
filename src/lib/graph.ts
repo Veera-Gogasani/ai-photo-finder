@@ -37,6 +37,7 @@ export interface PhotoItem {
   webUrl?: string;
   thumbSmall?: Thumb; // gallery
   thumbLarge?: Thumb; // face detection
+  file?: File; // set when the photo comes from a folder on the employee's device
 }
 
 export const IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif'];
