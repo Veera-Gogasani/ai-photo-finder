@@ -1,5 +1,6 @@
 import * as faceapi from '@vladmandic/face-api';
-import { euclidean, type FaceHit } from './matching';
+import { tileRects } from './tiles';
+export { tileRects };
 
 /**
  * All face processing runs locally in the employee's browser.
@@ -80,21 +81,68 @@ export async function extractReference(canvas: HTMLCanvasElement): Promise<Refer
   return { descriptor: main.descriptor, faceCount: results.length, preview: c.toDataURL('image/jpeg', 0.85) };
 }
 
-/** Finds every face in a (group) photo and measures each against the reference. */
-export async function analysePhoto(canvas: HTMLCanvasElement, reference: Float32Array): Promise<FaceHit[]> {
+export interface FaceObs {
+  descriptor: Float32Array;
+  box: { x: number; y: number; width: number; height: number }; // relative 0..1
+  score: number;
+}
+
+type Det = { descriptor: Float32Array; x: number; y: number; w: number; h: number; score: number; tile: boolean };
+
+async function detectOn(input: HTMLCanvasElement, minConfidence: number) {
+  return faceapi.detectAllFaces(input, detectorOptions(minConfidence)).withFaceLandmarks().withFaceDescriptors();
+}
+
+function iou(a: Det, b: Det): number {
+  const x1 = Math.max(a.x, b.x), y1 = Math.max(a.y, b.y);
+  const x2 = Math.min(a.x + a.w, b.x + b.w), y2 = Math.min(a.y + a.h, b.y + b.h);
+  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+  return inter / (a.w * a.h + b.w * b.h - inter || 1);
+}
+
+/**
+ * Finds every face in a (group) photo and returns a descriptor for each.
+ *
+ * Group photos often contain small faces that a single detector pass at 512 px misses. Like
+ * desktop tools (digiKam, Immich) we look closer: one pass over the whole photo plus passes over
+ * overlapping tiles (2×2, and 3×3 for very large photos), each analysed at full detector
+ * resolution. Duplicates are merged, keeping the sharper (higher-resolution) detection.
+ */
+export async function analysePhoto(canvas: HTMLCanvasElement, thorough = true): Promise<FaceObs[]> {
   await loadFaceModels();
-  const results = await faceapi
-    .detectAllFaces(canvas, detectorOptions(0.35))
-    .withFaceLandmarks()
-    .withFaceDescriptors();
-  const hits = results.map((r) => {
-    const b = r.detection.box;
-    return {
-      distance: euclidean(r.descriptor, reference),
-      box: { x: b.x / canvas.width, y: b.y / canvas.height, width: b.width / canvas.width, height: b.height / canvas.height },
-    };
-  });
-  // Yield to the browser between photos so the page stays responsive.
+  const W = canvas.width, H = canvas.height;
+  const dets: Det[] = [];
+  const add = (res: Awaited<ReturnType<typeof detectOn>>, ox: number, oy: number, tile: boolean) => {
+    for (const r of res) {
+      const b = r.detection.box;
+      dets.push({ descriptor: r.descriptor, x: b.x + ox, y: b.y + oy, w: b.width, h: b.height, score: r.detection.score, tile });
+    }
+  };
+  add(await detectOn(canvas, 0.3), 0, 0, false);
+  // Look closer only where it can help: group shots, small faces, or nothing found at all.
+  const needsCloserLook = dets.length === 0 || dets.length >= 3 || dets.some((d) => Math.max(d.w, d.h) < Math.max(W, H) * 0.06);
+  if (thorough && needsCloserLook && Math.max(W, H) >= 900) {
+    const grids = Math.max(W, H) >= 2400 ? [2, 3] : [2];
+    const tileCanvas = document.createElement('canvas');
+    for (const g of grids) {
+      for (const t of tileRects(W, H, g)) {
+        tileCanvas.width = t.w;
+        tileCanvas.height = t.h;
+        tileCanvas.getContext('2d')!.drawImage(canvas, t.x, t.y, t.w, t.h, 0, 0, t.w, t.h);
+        add(await detectOn(tileCanvas, 0.35), t.x, t.y, true);
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+    tileCanvas.width = tileCanvas.height = 0;
+  }
+  // Merge overlapping detections: prefer tile detections (more pixels per face), then higher score.
+  dets.sort((a, b) => (b.tile ? 0.08 : 0) + b.score - ((a.tile ? 0.08 : 0) + a.score));
+  const kept: Det[] = [];
+  for (const d of dets) {
+    if (Math.min(d.w, d.h) < 18) continue; // too small to recognise reliably
+    if (kept.some((k) => iou(k, d) > 0.3 || (k.x <= d.x + d.w / 2 && d.x + d.w / 2 <= k.x + k.w && k.y <= d.y + d.h / 2 && d.y + d.h / 2 <= k.y + k.h))) continue;
+    kept.push(d);
+  }
   await new Promise((r) => setTimeout(r, 0));
-  return hits;
+  return kept.map((d) => ({ descriptor: d.descriptor, score: d.score, box: { x: d.x / W, y: d.y / H, width: d.w / W, height: d.h / H } }));
 }

@@ -32,3 +32,25 @@ describe('zipPathFor', () => {
     expect(zipPathFor({ ...p, name: 'a:b?.png' }, used)).toBe('VYBE 2026/Day 1/a_b_.png');
   });
 });
+
+import { scoreFace } from '../src/lib/matching';
+import { tileRects } from '../src/lib/tiles';
+describe('scoreFace', () => {
+  it('uses the closest of several references', () => {
+    expect(scoreFace([0, 0], [[3, 4], [0, 1]])).toBe(1);
+  });
+  it('rejects faces closer to a "Not me" face', () => {
+    expect(scoreFace([0, 0], [[0, 1]], [[0, 0.1]])).toBe(Infinity);
+    expect(scoreFace([0, 0], [[0, 0.1]], [[0, 1]])).toBeCloseTo(0.1);
+  });
+  it('returns Infinity with no references', () => expect(scoreFace([0], [])).toBe(Infinity));
+});
+describe('tileRects', () => {
+  it('covers the whole image with overlapping tiles', () => {
+    const t = tileRects(1600, 1200, 2);
+    expect(t).toHaveLength(4);
+    expect(Math.max(...t.map((r) => r.x + r.w))).toBe(1600);
+    expect(Math.max(...t.map((r) => r.y + r.h))).toBe(1200);
+    expect(t[0].w).toBeGreaterThan(800); // overlap
+  });
+});

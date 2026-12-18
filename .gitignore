@@ -8,3 +8,4 @@ public/config.json
 *.log
 .DS_Store
 coverage/
+public/__bench/

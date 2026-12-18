@@ -1,6 +1,5 @@
 import { GraphClient, refreshThumb, getDownloadUrl, type PhotoItem } from './graph';
-import { analysePhoto, blobToCanvas } from './face';
-import type { FaceHit } from './matching';
+import { analysePhoto, blobToCanvas, type FaceObs } from './face';
 
 async function canDecode(blob: Blob): Promise<boolean> {
   try {
@@ -13,7 +12,7 @@ async function canDecode(blob: Blob): Promise<boolean> {
 
 export interface PhotoResult {
   photo: PhotoItem;
-  hits: FaceHit[];
+  faces: FaceObs[];
   error?: string;
 }
 
@@ -74,10 +73,10 @@ async function imageForAnalysis(client: GraphClient | null, p: PhotoItem, signal
 export async function runFaceSearch(
   client: GraphClient | null,
   photos: PhotoItem[],
-  reference: Float32Array,
   onResult: (r: PhotoResult, index: number) => void,
   signal?: AbortSignal,
   prefetch = 4,
+  thorough = true,
 ): Promise<void> {
   const pending = new Map<number, Promise<Blob>>();
   let nextToFetch = 0;
@@ -96,13 +95,13 @@ export async function runFaceSearch(
     pending.delete(i);
     try {
       const blob = await pr;
-      const canvas = await blobToCanvas(blob);
-      const hits = await analysePhoto(canvas, reference);
+      const canvas = await blobToCanvas(blob, thorough ? 2400 : 1600);
+      const faces = await analysePhoto(canvas, thorough);
       canvas.width = canvas.height = 0; // free memory
-      onResult({ photo: photos[i], hits }, i);
+      onResult({ photo: photos[i], faces }, i);
     } catch (e) {
       if ((e as Error).name === 'AbortError') throw e;
-      onResult({ photo: photos[i], hits: [], error: (e as Error).message }, i);
+      onResult({ photo: photos[i], faces: [], error: (e as Error).message }, i);
     }
   }
 }

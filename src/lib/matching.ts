@@ -54,3 +54,23 @@ export function bestHit(hits: FaceHit[]): FaceHit | null {
   for (const h of hits) if (!best || h.distance < best.distance) best = h;
   return best;
 }
+
+/**
+ * Scores one detected face against everything known about the person:
+ *  - refs: reference photos plus faces the employee confirmed as "Me"
+ *  - negatives: faces the employee marked "Not me"
+ * The distance is the smallest distance to any reference (several references cover different
+ * angles, glasses, lighting). If the face is clearly closer to a rejected face than to any
+ * reference, it is treated as someone else — this is how desktop tools learn from corrections.
+ */
+export function scoreFace(desc: ArrayLike<number>, refs: ArrayLike<number>[], negatives: ArrayLike<number>[] = []): number {
+  if (!refs.length) return Infinity;
+  let best = Infinity;
+  for (const r of refs) best = Math.min(best, euclidean(desc, r));
+  if (negatives.length) {
+    let neg = Infinity;
+    for (const n of negatives) neg = Math.min(neg, euclidean(desc, n));
+    if (neg + 0.02 < best) return Infinity;
+  }
+  return best;
+}

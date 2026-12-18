@@ -167,3 +167,49 @@ h3 { font-size: 17px; }
 .inline-form { display: flex; gap: 6px; }
 .inline-form input { flex: 1; min-width: 0; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; font: inherit; font-size: 13px; }
 .inline-form .btn { flex: none; }
+
+/* ---- multi-reference ---- */
+.refs { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.ref-chip { position: relative; }
+.ref-chip img { width: 64px; height: 64px; object-fit: cover; border-radius: 50%; border: 3px solid var(--blue-50); display: block; }
+.ref-x { position: absolute; top: -4px; right: -4px; width: 22px; height: 22px; border-radius: 50%; border: 0; background: var(--navy-900); color: #fff; font-size: 11px; cursor: pointer; }
+.toggle-row { display: flex; gap: 8px; align-items: flex-start; color: var(--muted); margin: 12px 0 4px; line-height: 1.4; cursor: pointer; }
+.toggle-row input { margin-top: 2px; width: 16px; height: 16px; accent-color: var(--blue-500); }
+.learn-note { color: var(--green); font-weight: 600; margin: 4px 0 0; }
+
+/* ---- view switch ---- */
+.controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.seg { display: inline-flex; background: var(--blue-50); border-radius: 10px; padding: 3px; }
+.seg button { border: 0; background: transparent; padding: 6px 12px; border-radius: 8px; font-size: 13px; font-weight: 600; color: var(--navy-800); cursor: pointer; }
+.seg button.on { background: var(--white); box-shadow: 0 1px 3px rgba(11,31,68,.15); color: var(--navy-900); }
+
+/* ---- feedback ---- */
+.tile-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 4px; }
+.fb { display: inline-flex; gap: 4px; }
+.fb-btn { border: 1px solid var(--line); background: var(--white); border-radius: 8px; padding: 4px 8px; font-size: 12px; font-weight: 600; cursor: pointer; color: var(--navy-800); }
+.fb-btn.me:hover, .fb-btn.me.on { background: #e8f7ee; border-color: #9fd8b5; color: var(--green); }
+.fb-btn.notme:hover { background: #fdecec; border-color: #f5c2c2; color: var(--red); }
+.faces-pill { position: absolute; right: 8px; bottom: 8px; background: rgba(11,31,68,.8); color: #fff; font-size: 11px; font-weight: 700; padding: 3px 7px; border-radius: 99px; }
+
+/* ---- list view ---- */
+.list { display: grid; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.list-head, .row { display: grid; grid-template-columns: 40px 132px minmax(120px, 1.2fr) minmax(120px, 1.4fr) 170px 60px 230px; align-items: center; gap: 12px; padding: 8px 12px; }
+.list-head { background: var(--blue-50); font-size: 12px; font-weight: 700; color: var(--navy-800); text-transform: uppercase; letter-spacing: .04em; }
+.row { border-top: 1px solid var(--line); font-size: 13px; }
+.row.selected { background: #f1f6ff; }
+.row-check input { width: 18px; height: 18px; accent-color: var(--blue-500); }
+.row-thumb { position: relative; display: flex; gap: 6px; align-items: center; border: 0; background: none; padding: 0; cursor: zoom-in; }
+.row-thumb > img { width: 76px; height: 56px; object-fit: cover; border-radius: 8px; }
+.facecrop { position: relative; display: inline-block; width: 48px; height: 48px; border-radius: 50%; overflow: hidden; border: 2px solid var(--green); background: #e9eef7; flex: none; }
+.facecrop img { position: absolute; max-width: none; }
+.row-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-path { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-faces { text-align: center; color: var(--muted); }
+.row-actions { display: flex; gap: 6px; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
+.badge.inline { position: static; display: inline-block; }
+@media (max-width: 980px) {
+  .list-head { display: none; }
+  .row { grid-template-columns: 32px 1fr; grid-template-areas: "c t" "c n" "c p" "c b" "c a"; row-gap: 4px; }
+  .row-check { grid-area: c; align-self: start; } .row-thumb { grid-area: t; } .row-name { grid-area: n; } .row-path { grid-area: p; }
+  .row > span:nth-of-type(3) { grid-area: b; } .row-faces { display: none; } .row-actions { grid-area: a; justify-content: flex-start; }
+}

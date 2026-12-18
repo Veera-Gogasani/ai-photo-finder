@@ -3,8 +3,8 @@ import type { AccountInfo } from '@azure/msal-browser';
 import { loadConfig, missingConfig, type AppConfig } from './lib/config';
 import * as auth from './lib/auth';
 import { GraphClient, GraphError, crawlPhotos, resolveFolder, refreshThumb, type CrawlProgress, type FolderRef, type PhotoItem } from './lib/graph';
-import { extractReference, blobToCanvas, loadFaceModels, type ReferenceFace } from './lib/face';
-import { bestHit, classify, similarityPercent, SENSITIVITY_PRESETS, type FaceHit, type MatchBand } from './lib/matching';
+import { extractReference, blobToCanvas, loadFaceModels, type ReferenceFace, type FaceObs } from './lib/face';
+import { classify, scoreFace, similarityPercent, SENSITIVITY_PRESETS, type FaceHit, type MatchBand } from './lib/matching';
 import { runFaceSearch } from './lib/search';
 import { downloadOne, downloadZip } from './lib/download';
 import CameraModal from './components/CameraModal';
@@ -13,7 +13,8 @@ import { loadApiPhotos } from './lib/photoApi';
 
 type Phase = 'loading' | 'setup' | 'signedOut' | 'connecting' | 'connected' | 'denied' | 'error';
 type Preset = keyof typeof SENSITIVITY_PRESETS;
-interface Result { hits: FaceHit[]; best: FaceHit | null; error?: string }
+interface Result { faces: FaceObs[]; error?: string }
+interface Match { photo: PhotoItem; best: FaceHit; band: MatchBand; faceCount: number; confirmed: boolean }
 
 const MOCK = import.meta.env.DEV && new URLSearchParams(window.location.search).has('mock');
 
@@ -43,7 +44,13 @@ export default function App() {
   const folderInputRef = useRef<HTMLInputElement>(null);
   const filesInputRef = useRef<HTMLInputElement>(null);
 
-  const [reference, setReference] = useState<ReferenceFace | null>(null);
+  const [references, setReferences] = useState<ReferenceFace[]>([]);
+  const reference = references[0] ?? null;
+  // Learning from the employee's corrections (session memory only).
+  const [confirmed, setConfirmed] = useState<Map<string, Float32Array>>(new Map());
+  const [rejected, setRejected] = useState<Map<string, Float32Array[]>>(new Map());
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>(() => { try { return (localStorage.getItem('apf.view') as 'grid' | 'list') || 'grid'; } catch { return 'grid'; } });
+  const [thorough, setThorough] = useState(true);
   const [refBusy, setRefBusy] = useState(false);
   const [refError, setRefError] = useState('');
   const [camera, setCamera] = useState(false);
@@ -211,10 +218,9 @@ export default function App() {
     try {
       const canvas = await blobToCanvas(blob, 1280);
       const ref = await extractReference(canvas);
-      setReference(ref);
+      setReferences((prev) => [...prev, ref].slice(0, 3));
       if (ref.faceCount > 1) setToast(`${ref.faceCount} faces found — using the largest one. For best results use a photo of just you.`);
     } catch (e) {
-      setReference(null);
       setRefError((e as Error).message);
     } finally {
       setRefBusy(false);
@@ -223,7 +229,9 @@ export default function App() {
 
   const clearFaceData = () => {
     abortRef.current?.abort();
-    setReference(null);
+    setReferences([]);
+    setConfirmed(new Map());
+    setRejected(new Map());
     setResults(new Map());
     setSelected(new Set());
     setProcessed(0);
@@ -243,12 +251,14 @@ export default function App() {
     setSelected(new Set());
     setProcessed(0);
     setFacesDetected(0);
+    setConfirmed(new Map());
+    setRejected(new Map());
     try {
-      await runFaceSearch(source === 'sharepoint' ? clientRef.current : null, photos, reference.descriptor, (r) => {
+      await runFaceSearch(source === 'sharepoint' ? clientRef.current : null, photos, (r) => {
         setProcessed((n) => n + 1);
-        setFacesDetected((n) => n + r.hits.length);
-        setResults((prev) => new Map(prev).set(r.photo.id, { hits: r.hits, best: bestHit(r.hits), error: r.error }));
-      }, ac.signal);
+        setFacesDetected((n) => n + r.faces.length);
+        setResults((prev) => new Map(prev).set(r.photo.id, { faces: r.faces, error: r.error }));
+      }, ac.signal, 4, thorough);
       setSearchDone(true);
     } catch (e) {
       if ((e as Error).name !== 'AbortError') setToast((e as Error).message);
@@ -260,16 +270,48 @@ export default function App() {
   // ---------- derived ----------
   const sens = SENSITIVITY_PRESETS[preset];
   const photoById = useMemo(() => new Map(photos.map((p) => [p.id, p])), [photos]);
+  // Everything known about the person: reference photos + faces confirmed as "Me".
+  const refDescs = useMemo(() => [...references.map((r) => r.descriptor), ...confirmed.values()], [references, confirmed]);
+  const negDescs = useMemo(() => [...rejected.values()].flat(), [rejected]);
   const matches = useMemo(() => {
-    const list: { photo: PhotoItem; best: FaceHit; band: MatchBand }[] = [];
+    const list: Match[] = [];
     results.forEach((r, id) => {
-      if (!r.best) return;
-      const band = classify(r.best.distance, sens);
       const photo = photoById.get(id);
-      if (band !== 'none' && photo) list.push({ photo, best: r.best, band });
+      if (!photo || !r.faces.length) return;
+      const conf = confirmed.get(id);
+      let best: FaceHit | null = null;
+      for (const f of r.faces) {
+        const d = conf && f.descriptor === conf ? 0 : scoreFace(f.descriptor, refDescs, negDescs);
+        if (!best || d < best.distance) best = { distance: d, box: f.box };
+      }
+      if (!best || !Number.isFinite(best.distance)) return;
+      const band = conf ? 'strong' : classify(best.distance, sens);
+      if (band !== 'none') list.push({ photo, best, band, faceCount: r.faces.length, confirmed: !!conf });
     });
     return list.sort((a, b) => a.best.distance - b.best.distance);
-  }, [results, sens, photoById]);
+  }, [results, sens, photoById, refDescs, negDescs, confirmed]);
+
+  // "Me" / "Not me": the closest face in that photo becomes a positive or negative example.
+  const bestFaceOf = (id: string): FaceObs | null => {
+    const r = results.get(id);
+    if (!r?.faces.length) return null;
+    return r.faces.reduce((a, b) => (scoreFace(b.descriptor, refDescs, negDescs) < scoreFace(a.descriptor, refDescs, negDescs) ? b : a));
+  };
+  const markMe = (id: string) => {
+    const f = bestFaceOf(id);
+    if (!f) return;
+    setConfirmed((prev) => new Map(prev).set(id, f.descriptor));
+    setToast('Thanks — using this photo to find more of you.');
+  };
+  const markNotMe = (id: string) => {
+    const f = bestFaceOf(id);
+    if (!f) return;
+    setConfirmed((prev) => { const n = new Map(prev); n.delete(id); return n; });
+    setRejected((prev) => new Map(prev).set(id, [...(prev.get(id) ?? []), f.descriptor]));
+    setSelected((prev) => { const n = new Set(prev); n.delete(id); return n; });
+    setToast('Removed. Similar-looking faces will be filtered out.');
+  };
+  const setView = (v: 'grid' | 'list') => { setViewMode(v); try { localStorage.setItem('apf.view', v); } catch { /* ignore */ } };
   const visible = filter === 'all' ? matches : matches.filter((m) => m.band === filter);
   const counts = useMemo(() => {
     const c = { strong: 0, likely: 0, review: 0 };
@@ -477,17 +519,22 @@ export default function App() {
               <div className={`card step ${reference ? 'done' : ''} ${!connected ? 'locked' : ''}`}>
                 <div className="step-no">2</div>
                 <h3>Add your reference photo</h3>
-                {reference ? (
-                  <div className="ref">
-                    <img src={reference.preview} alt="Your reference face" />
-                    <div>
-                      <div className="status ok">● Face detected</div>
-                      <button className="link" onClick={() => setReference(null)}>Change photo</button>
-                    </div>
+                {references.length > 0 && (
+                  <div className="refs">
+                    {references.map((r, i) => (
+                      <div className="ref-chip" key={i}>
+                        <img src={r.preview} alt={`Reference ${i + 1}`} />
+                        <button className="ref-x" aria-label="Remove this reference photo" onClick={() => setReferences((prev) => prev.filter((_, j) => j !== i))}>✕</button>
+                      </div>
+                    ))}
+                    <div className="status ok">● {references.length} reference photo{references.length > 1 ? 's' : ''}</div>
                   </div>
-                ) : (
+                )}
+                {references.length < 3 && (
                   <>
-                    <p className="muted">A clear, front-facing photo of just you works best.</p>
+                    <p className="muted">{references.length === 0
+                      ? 'A clear, front-facing photo of just you works best.'
+                      : 'Optional: add 1–2 more photos (different angle, with/without glasses) for better accuracy.'}</p>
                     <div className="btn-row">
                       <button className="btn btn-outline" disabled={!connected || refBusy} onClick={() => fileRef.current?.click()}>Upload Reference Photo</button>
                       <button className="btn btn-outline" disabled={!connected || refBusy} onClick={takeSelfie}>Take a Selfie</button>
@@ -498,6 +545,7 @@ export default function App() {
                     {refError && <div className="alert alert-warn">{refError}</div>}
                   </>
                 )}
+                {refBusy && references.length >= 3 && <p className="muted small"><span className="spinner sm" /> Checking your photo…</p>}
               </div>
 
               {/* Step 3 */}
@@ -514,6 +562,10 @@ export default function App() {
                   )}
                 </div>
                 {indexing && reference && <p className="muted small">Waiting for the folder index to finish…</p>}
+                <label className="toggle-row small">
+                  <input type="checkbox" checked={thorough} onChange={(e) => setThorough(e.target.checked)} disabled={searching} />
+                  <span><b>Group-photo mode</b> — looks closer to find small faces in crowds (slower)</span>
+                </label>
                 <p className="muted small">Your photo is compared with event photos on this device only. Face data is not uploaded or saved.</p>
                 {(searching || searchDone) && (
                   <>
@@ -536,9 +588,14 @@ export default function App() {
                 <div className="results-head">
                   <div>
                     <h2>Your matching photos</h2>
-                    <p className="muted small">Scores are similarity indicators, not identity verification. Please review each photo before downloading.</p>
+                    <p className="muted small">Scores are similarity indicators, not identity verification. Tap <b>✓ Me</b> or <b>✕ Not me</b> on any photo — the search learns from your answers and updates instantly.</p>
+                    {(confirmed.size > 0 || rejected.size > 0) && <p className="learn-note small">Learning from {confirmed.size} confirmed and {rejected.size} rejected photo(s).</p>}
                   </div>
                   <div className="controls">
+                    <div className="seg" role="group" aria-label="View">
+                      <button className={viewMode === 'grid' ? 'on' : ''} onClick={() => setView('grid')} aria-pressed={viewMode === 'grid'}>▦ Grid</button>
+                      <button className={viewMode === 'list' ? 'on' : ''} onClick={() => setView('list')} aria-pressed={viewMode === 'list'}>☰ List</button>
+                    </div>
                     <label className="small">Sensitivity{' '}
                       <select value={preset} onChange={(e) => setPreset(e.target.value as Preset)}>
                         <option value="strict">Strict</option>
@@ -568,17 +625,31 @@ export default function App() {
                   <div className="empty">No matching photos found. Try the <b>Relaxed</b> sensitivity or a clearer reference photo.</div>
                 )}
                 {failedCount > 0 && searchDone && <p className="muted small">{failedCount} photo(s) could not be analysed (no preview available or no access).</p>}
-                <div className="grid">
-                  {visible.map(({ photo, best, band }) => (
-                    <Tile key={photo.id} photo={photo} best={best} band={band} checked={selected.has(photo.id)}
-                      onToggle={() => toggle(photo.id)} onOpen={() => setPreview(photo)} onDownload={() => doOne(photo)} client={clientRef.current} />
-                  ))}
-                </div>
+                {viewMode === 'grid' ? (
+                  <div className="grid">
+                    {visible.map((m) => (
+                      <Tile key={m.photo.id} m={m} checked={selected.has(m.photo.id)}
+                        onToggle={() => toggle(m.photo.id)} onOpen={() => setPreview(m.photo)} onDownload={() => doOne(m.photo)}
+                        onMe={() => markMe(m.photo.id)} onNotMe={() => markNotMe(m.photo.id)} client={clientRef.current} />
+                    ))}
+                  </div>
+                ) : (
+                  <div className="list" role="table" aria-label="Matching photos">
+                    <div className="list-head" role="row">
+                      <span /><span>Photo</span><span>File name</span><span>Folder</span><span>Match</span><span>Faces</span><span>Actions</span>
+                    </div>
+                    {visible.map((m) => (
+                      <Row key={m.photo.id} m={m} checked={selected.has(m.photo.id)}
+                        onToggle={() => toggle(m.photo.id)} onOpen={() => setPreview(m.photo)} onDownload={() => doOne(m.photo)}
+                        onMe={() => markMe(m.photo.id)} onNotMe={() => markNotMe(m.photo.id)} client={clientRef.current} />
+                    ))}
+                  </div>
+                )}
               </section>
             )}
 
             <section className="privacy muted small">
-              🔒 Privacy: face matching runs entirely in your browser. Your reference face and the face data of event photos are kept in memory only and are deleted when you close this tab or click{' '}
+              🔒 Privacy: face matching runs entirely in your browser. Your reference photos and the face data of event photos are kept in this tab's memory only and are deleted when you close this tab or click{' '}
               <button className="link" onClick={clearFaceData}>Clear my face data</button>. Photos are read with your own Microsoft 365 permissions.
             </section>
           </>
@@ -587,7 +658,7 @@ export default function App() {
 
       {camera && <CameraModal onCapture={handleReference} onClose={() => setCamera(false)} />}
       {preview && (
-        <PreviewModal photo={preview} result={results.get(preview.id)} sens={sens} checked={selected.has(preview.id)}
+        <PreviewModal photo={preview} result={results.get(preview.id)} sens={sens} refDescs={refDescs} negDescs={negDescs} checked={selected.has(preview.id)}
           onToggle={() => toggle(preview.id)} onDownload={() => doOne(preview)} onClose={() => setPreview(null)} client={clientRef.current} />
       )}
       {toast && <div className="toast" role="status">{toast}</div>}
@@ -624,14 +695,46 @@ function useThumb(photo: PhotoItem, client: GraphClient | null, large = false) {
   return { src, onError };
 }
 
-function Tile(props: { photo: PhotoItem; best: FaceHit; band: MatchBand; checked: boolean; onToggle: () => void; onOpen: () => void; onDownload: () => void; client: GraphClient | null }) {
-  const { photo, best, band, checked } = props;
+type ItemProps = { m: Match; checked: boolean; onToggle: () => void; onOpen: () => void; onDownload: () => void; onMe: () => void; onNotMe: () => void; client: GraphClient | null };
+
+function Feedback({ m, onMe, onNotMe }: { m: Match; onMe: () => void; onNotMe: () => void }) {
+  return (
+    <div className="fb">
+      <button className={`fb-btn me ${m.confirmed ? 'on' : ''}`} onClick={onMe} title="Yes, this is me">✓ Me</button>
+      <button className="fb-btn notme" onClick={onNotMe} title="Not me — hide and learn">✕ Not me</button>
+    </div>
+  );
+}
+
+/** Face crop cut from the already-loaded thumbnail (no extra download). */
+function FaceCrop({ src, box }: { src: string; box: FaceHit['box'] }) {
+  const [aspect, setAspect] = useState(0); // height / width of the photo
+  const pad = 0.4;
+  const bw = box.width * (1 + 2 * pad);
+  const bx = Math.max(0, box.x - box.width * pad);
+  const cy = box.y + box.height / 2; // face centre (relative)
+  // container is square = bw of photo width; img scaled so that bw maps to 100% of container
+  const scale = 100 / bw; // img width in % of container
+  const left = -(bx / bw) * 100;
+  const top = aspect ? -(cy * aspect / bw) * 100 + 50 : 0; // % of container width
+  return (
+    <span className="facecrop" aria-hidden="true">
+      <img src={src} alt="" onLoad={(e) => setAspect(e.currentTarget.naturalHeight / e.currentTarget.naturalWidth)}
+        style={{ width: `${scale}%`, left: `${left}%`, top: `${top}%`, visibility: aspect ? 'visible' : 'hidden' }} />
+    </span>
+  );
+}
+
+function Tile(props: ItemProps) {
+  const { m, checked } = props;
+  const { photo, best, band } = m;
   const { src, onError } = useThumb(photo, props.client);
   return (
     <div className={`tile ${checked ? 'selected' : ''}`}>
       <button className="tile-img" onClick={props.onOpen} aria-label={`Preview ${photo.name}`}>
         {src ? <img src={src} alt={photo.name} loading="lazy" onError={onError} /> : <div className="noimg">No preview</div>}
-        <span className={`badge badge-${band}`}>{similarityPercent(best.distance)}% · {BAND_LABEL[band]}</span>
+        <span className={`badge badge-${band}`}>{m.confirmed ? '✓ Confirmed' : `${similarityPercent(best.distance)}% · ${BAND_LABEL[band]}`}</span>
+        {m.faceCount > 1 && <span className="faces-pill">👥 {m.faceCount}</span>}
       </button>
       <label className="tile-check">
         <input type="checkbox" checked={checked} onChange={props.onToggle} aria-label={`Select ${photo.name}`} />
@@ -639,13 +742,39 @@ function Tile(props: { photo: PhotoItem; best: FaceHit; band: MatchBand; checked
       <div className="tile-meta">
         <div className="tile-name" title={photo.name}>{photo.name}</div>
         <div className="tile-path" title={photo.folderPath}>📁 {photo.folderPath}</div>
-        <button className="link small" onClick={props.onDownload}>Download</button>
+        <div className="tile-actions">
+          <Feedback m={m} onMe={props.onMe} onNotMe={props.onNotMe} />
+          <button className="link small" onClick={props.onDownload}>Download</button>
+        </div>
       </div>
     </div>
   );
 }
 
-function PreviewModal(props: { photo: PhotoItem; result?: Result; sens: typeof SENSITIVITY_PRESETS.balanced; checked: boolean; onToggle: () => void; onDownload: () => void; onClose: () => void; client: GraphClient | null }) {
+function Row(props: ItemProps) {
+  const { m, checked } = props;
+  const { photo, best, band } = m;
+  const { src, onError } = useThumb(photo, props.client);
+  return (
+    <div className={`row ${checked ? 'selected' : ''}`} role="row">
+      <label className="row-check"><input type="checkbox" checked={checked} onChange={props.onToggle} aria-label={`Select ${photo.name}`} /></label>
+      <button className="row-thumb" onClick={props.onOpen} aria-label={`Preview ${photo.name}`}>
+        {src ? <img src={src} alt="" loading="lazy" onError={onError} /> : <span className="noimg">–</span>}
+        {src && <FaceCrop src={src} box={best.box} />}
+      </button>
+      <span className="row-name" title={photo.name}>{photo.name}</span>
+      <span className="row-path" title={photo.folderPath}>📁 {photo.folderPath}</span>
+      <span><span className={`badge inline badge-${band}`}>{m.confirmed ? '✓ Confirmed' : `${similarityPercent(best.distance)}% · ${BAND_LABEL[band]}`}</span></span>
+      <span className="row-faces">{m.faceCount}</span>
+      <span className="row-actions">
+        <Feedback m={m} onMe={props.onMe} onNotMe={props.onNotMe} />
+        <button className="btn btn-ghost btn-sm" onClick={props.onDownload}>Download</button>
+      </span>
+    </div>
+  );
+}
+
+function PreviewModal(props: { photo: PhotoItem; result?: Result; sens: typeof SENSITIVITY_PRESETS.balanced; refDescs: Float32Array[]; negDescs: Float32Array[]; checked: boolean; onToggle: () => void; onDownload: () => void; onClose: () => void; client: GraphClient | null }) {
   const { photo, result, sens } = props;
   const { src, onError } = useThumb(photo, props.client, true);
   useEffect(() => {
@@ -666,8 +795,9 @@ function PreviewModal(props: { photo: PhotoItem; result?: Result; sens: typeof S
         <div className="preview-img">
           <div className="preview-inner">
             <img src={src} alt={photo.name} onError={onError} />
-            {result?.hits.map((h, i) => {
-              const band = classify(h.distance, sens);
+            {result?.faces.map((f, i) => {
+              const h = { distance: scoreFace(f.descriptor, props.refDescs, props.negDescs), box: f.box };
+              const band = Number.isFinite(h.distance) ? classify(h.distance, sens) : 'none';
               return (
                 <span key={i} className={`facebox ${band}`} title={band !== 'none' ? `${similarityPercent(h.distance)}% similarity` : ''}
                   style={{ left: `${h.box.x * 100}%`, top: `${h.box.y * 100}%`, width: `${h.box.width * 100}%`, height: `${h.box.height * 100}%` }} />
