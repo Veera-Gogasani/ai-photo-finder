@@ -52,6 +52,10 @@ export default function App() {
   const [toast, setToast] = useState('');
   const abortRef = useRef<AbortController | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const selfieRef = useRef<HTMLInputElement>(null);
+  // Phones and tablets: open the device's own front camera directly (no browser camera permission needed).
+  const isTouchDevice = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+  const takeSelfie = () => (isTouchDevice ? selfieRef.current?.click() : setCamera(true));
 
   // ---------- boot ----------
   useEffect(() => {
@@ -370,7 +374,8 @@ export default function App() {
                     <p className="muted">A clear, front-facing photo of just you works best.</p>
                     <div className="btn-row">
                       <button className="btn btn-outline" disabled={!connected || refBusy} onClick={() => fileRef.current?.click()}>Upload Reference Photo</button>
-                      <button className="btn btn-outline" disabled={!connected || refBusy} onClick={() => setCamera(true)}>Take a Selfie</button>
+                      <button className="btn btn-outline" disabled={!connected || refBusy} onClick={takeSelfie}>Take a Selfie</button>
+                      <input ref={selfieRef} type="file" accept="image/*" capture="user" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) handleReference(f); e.target.value = ''; }} />
                     </div>
                     <input ref={fileRef} type="file" accept="image/*" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) handleReference(f); e.target.value = ''; }} />
                     {refBusy && <p className="muted small"><span className="spinner sm" /> Checking your photo…</p>}

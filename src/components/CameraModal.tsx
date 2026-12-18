@@ -5,24 +5,41 @@ interface Props {
   onClose: () => void;
 }
 
+type CamError = { kind: 'blocked' | 'nocamera' | 'busy' | 'unsupported'; text: string } | null;
+
+function browserHelp(): string {
+  const ua = navigator.userAgent;
+  if (/Edg\//.test(ua)) return 'Click the lock icon at the left of the address bar → Permissions for this site → Camera → Allow, then click "Try again".';
+  if (/Chrome\//.test(ua)) return 'Click the camera or lock icon at the left of the address bar → Camera → Allow, then click "Try again".';
+  if (/Firefox\//.test(ua)) return 'Click the camera icon in the address bar → remove "Blocked temporarily", then click "Try again" and choose Allow.';
+  if (/Safari\//.test(ua)) return 'Open Safari → Settings for this Website → Camera → Allow, then click "Try again".';
+  return 'Allow camera access for this site in your browser settings, then click "Try again".';
+}
+
 /**
- * Live selfie capture using getUserMedia (Windows webcams, Android Chrome, iPhone Safari).
- * Requires HTTPS. If the camera is blocked or unavailable, offers the phone's native camera
- * through <input capture="user"> instead.
+ * Live selfie capture (Windows webcams, Mac, Android Chrome, iPhone Safari). The camera starts
+ * as soon as this opens; the browser shows its own "Allow camera" prompt the first time.
+ * Websites cannot grant themselves camera access, so if it was blocked we show exact steps,
+ * a retry button, and a fallback to upload a photo.
  */
 export default function CameraModal({ onCapture, onClose }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fallbackRef = useRef<HTMLInputElement>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<CamError>(null);
+  const [starting, setStarting] = useState(true);
   const [facing, setFacing] = useState<'user' | 'environment'>('user');
+  const [attempt, setAttempt] = useState(0);
+  const [countdown, setCountdown] = useState<number | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       setError(null);
-      if (!navigator.mediaDevices?.getUserMedia) {
-        setError('This browser cannot open the camera here. Use "Open phone camera" below instead.');
+      setStarting(true);
+      if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+        setError({ kind: 'unsupported', text: 'This browser window cannot use the camera. Open the app link in Chrome, Edge or Safari, or upload a photo instead.' });
+        setStarting(false);
         return;
       }
       try {
@@ -41,13 +58,15 @@ export default function CameraModal({ onCapture, onClose }: Props) {
         }
       } catch (e) {
         const name = (e as Error).name;
-        setError(
-          name === 'NotAllowedError'
-            ? 'Camera permission was denied. Allow camera access in your browser settings, or use "Open phone camera".'
-            : name === 'NotFoundError'
-              ? 'No camera was found on this device. Upload a photo instead.'
-              : 'The camera could not be started. Close other apps using it, or upload a photo instead.',
-        );
+        if (name === 'NotAllowedError' || name === 'SecurityError') {
+          setError({ kind: 'blocked', text: `Camera access is blocked for this site. ${browserHelp()}` });
+        } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+          setError({ kind: 'nocamera', text: 'No camera was found on this device. Upload a photo instead.' });
+        } else {
+          setError({ kind: 'busy', text: 'The camera is being used by another app (Teams, Zoom…). Close it and click "Try again", or upload a photo.' });
+        }
+      } finally {
+        if (!cancelled) setStarting(false);
       }
     })();
     return () => {
@@ -55,7 +74,7 @@ export default function CameraModal({ onCapture, onClose }: Props) {
       streamRef.current?.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     };
-  }, [facing]);
+  }, [facing, attempt]);
 
   const capture = () => {
     const v = videoRef.current;
@@ -72,6 +91,18 @@ export default function CameraModal({ onCapture, onClose }: Props) {
     c.toBlob((b) => b && onCapture(b), 'image/jpeg', 0.92);
   };
 
+  // Hands-free option: 3-2-1 countdown, then capture.
+  useEffect(() => {
+    if (countdown === null) return;
+    if (countdown === 0) {
+      setCountdown(null);
+      capture();
+      return;
+    }
+    const t = setTimeout(() => setCountdown((n) => (n === null ? null : n - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [countdown]); // eslint-disable-line react-hooks/exhaustive-deps
+
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Take a selfie">
       <div className="modal camera-modal">
@@ -80,24 +111,28 @@ export default function CameraModal({ onCapture, onClose }: Props) {
           <button className="icon-btn" onClick={onClose} aria-label="Close">✕</button>
         </div>
         {error ? (
-          <div className="alert alert-warn">{error}</div>
+          <div className="alert alert-warn">{error.text}</div>
         ) : (
           <div className="camera-frame">
             <video ref={videoRef} playsInline muted className={facing === 'user' ? 'mirror' : ''} />
             <div className="face-guide" aria-hidden="true" />
+            {starting && <div className="camera-overlay">Starting camera… if your browser asks, click <b>Allow</b>.</div>}
+            {countdown !== null && <div className="camera-count">{countdown}</div>}
           </div>
         )}
         <p className="hint">Face the camera, remove sunglasses, and make sure your face is well lit.</p>
         <div className="modal-actions">
           {!error && (
             <>
-              <button className="btn btn-primary" onClick={capture}>Capture photo</button>
-              <button className="btn btn-ghost" onClick={() => setFacing((f) => (f === 'user' ? 'environment' : 'user'))}>
-                Switch camera
-              </button>
+              <button className="btn btn-primary" onClick={capture} disabled={starting}>Capture photo</button>
+              <button className="btn btn-ghost" onClick={() => setCountdown(3)} disabled={starting || countdown !== null}>Auto-capture in 3 s</button>
+              <button className="btn btn-ghost" onClick={() => setFacing((f) => (f === 'user' ? 'environment' : 'user'))}>Switch camera</button>
             </>
           )}
-          <button className="btn btn-ghost" onClick={() => fallbackRef.current?.click()}>Open phone camera</button>
+          {error && error.kind !== 'nocamera' && error.kind !== 'unsupported' && (
+            <button className="btn btn-primary" onClick={() => setAttempt((n) => n + 1)}>Try again</button>
+          )}
+          <button className="btn btn-ghost" onClick={() => fallbackRef.current?.click()}>Upload a photo instead</button>
           <input
             ref={fallbackRef}
             type="file"

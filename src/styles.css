@@ -155,3 +155,5 @@ h3 { font-size: 17px; }
 .or { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; margin: 14px 0 8px; text-transform: uppercase; letter-spacing: .08em; }
 .or::before, .or::after { content: ''; flex: 1; height: 1px; background: var(--line); }
 .step .link.small { margin-top: 8px; }
+.camera-overlay { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 20px; color: #fff; background: rgba(11,31,68,.55); font-size: 14px; }
+.camera-count { position: absolute; inset: 0; display: grid; place-items: center; color: #fff; font-size: 96px; font-weight: 800; text-shadow: 0 4px 24px rgba(0,0,0,.5); }
