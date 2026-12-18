@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { AccountInfo } from '@azure/msal-browser';
 import { loadConfig, missingConfig, type AppConfig } from './lib/config';
 import * as auth from './lib/auth';
 import { GraphClient, GraphError, crawlPhotos, resolveFolder, refreshThumb, type CrawlProgress, type FolderRef, type PhotoItem } from './lib/graph';
 import { extractReference, blobToCanvas, loadFaceModels, type ReferenceFace, type FaceObs } from './lib/face';
 import { classify, scoreFace, similarityPercent, SENSITIVITY_PRESETS, type FaceHit, type MatchBand } from './lib/matching';
+import { matchWithFaceGroup, type MatchSource } from './lib/faceGroups';
 import { runFaceSearch } from './lib/search';
 import { downloadOne, downloadZip } from './lib/download';
 import CameraModal from './components/CameraModal';
@@ -14,7 +15,7 @@ import { loadApiPhotos } from './lib/photoApi';
 type Phase = 'loading' | 'setup' | 'signedOut' | 'connecting' | 'connected' | 'denied' | 'error';
 type Preset = keyof typeof SENSITIVITY_PRESETS;
 interface Result { faces: FaceObs[]; error?: string }
-interface Match { photo: PhotoItem; best: FaceHit; band: MatchBand; faceCount: number; confirmed: boolean }
+interface Match { photo: PhotoItem; best: FaceHit; band: MatchBand; faceCount: number; confirmed: boolean; via: MatchSource }
 
 const MOCK = import.meta.env.DEV && new URLSearchParams(window.location.search).has('mock');
 
@@ -63,6 +64,7 @@ export default function App() {
   const [phaseInfo, setPhaseInfo] = useState<{ phase: 'quick' | 'refine'; total: number; done: number } | null>(null);
   const [startedAt, setStartedAt] = useState(0);
   const [results, setResults] = useState<Map<string, Result>>(new Map());
+  const [smartGroup, setSmartGroup] = useState<boolean>(() => { try { return localStorage.getItem('apf.smart') !== '0'; } catch { return true; } });
   const [processed, setProcessed] = useState(0);
   const [preset, setPreset] = useState<Preset>('balanced');
   const [filter, setFilter] = useState<'all' | MatchBand | 'p70' | 'p90'>('all');
@@ -290,30 +292,42 @@ export default function App() {
   const sens = SENSITIVITY_PRESETS[preset];
   const photoById = useMemo(() => new Map(photos.map((p) => [p.id, p])), [photos]);
   // Everything known about the person: reference photos + faces confirmed as "Me".
-  const refDescs = useMemo(() => [...references.map((r) => r.descriptor), ...confirmed.values()], [references, confirmed]);
+  const refDescs = useMemo(() => [...references.flatMap((r) => [r.descriptor, ...(r.extra ?? [])]), ...confirmed.values()], [references, confirmed]);
   const negDescs = useMemo(() => [...rejected.values()].flat(), [rejected]);
+  // Smart grouping (Google Photos-style face group) — recomputed lazily so scanning stays smooth.
+  const deferredResults = useDeferredValue(results);
   const matches = useMemo(() => {
     const list: Match[] = [];
-    results.forEach((r, id) => {
-      const photo = photoById.get(id);
-      if (!photo || !r.faces.length) return;
+    if (!refDescs.length) return list;
+    const faces: { photoId: string; index: number; descriptor: Float32Array; clothing?: Float32Array }[] = [];
+    const confIdx = new Map<string, number>();
+    deferredResults.forEach((r, id) => {
       const conf = confirmed.get(id);
-      let best: FaceHit | null = null;
-      for (const f of r.faces) {
-        const d = conf && f.descriptor === conf ? 0 : scoreFace(f.descriptor, refDescs, negDescs);
-        if (!best || d < best.distance) best = { distance: d, box: f.box };
-      }
-      if (!best || !Number.isFinite(best.distance)) return;
-      const band = conf ? 'strong' : classify(best.distance, sens);
-      if (band !== 'none') list.push({ photo, best, band, faceCount: r.faces.length, confirmed: !!conf });
+      r.faces.forEach((f, i) => {
+        faces.push({ photoId: id, index: i, descriptor: f.descriptor, clothing: f.clothing });
+        if (conf && f.descriptor === conf) confIdx.set(id, i);
+      });
+    });
+    const found = smartGroup
+      ? matchWithFaceGroup(faces, { sens, refs: refDescs, negatives: negDescs, confirmed: confIdx })
+      : matchWithFaceGroup(faces, { sens, refs: refDescs, negatives: negDescs, confirmed: confIdx, rounds: 0, outfit: false });
+    found.forEach((m, id) => {
+      const photo = photoById.get(id);
+      const r = deferredResults.get(id);
+      if (!photo || !r || !Number.isFinite(m.distance)) return;
+      const band = m.via === 'confirmed' ? 'strong' : classify(m.distance, sens);
+      if (band === 'none') return;
+      list.push({ photo, best: { distance: m.distance, box: r.faces[m.index].box }, band, faceCount: r.faces.length, confirmed: m.via === 'confirmed', via: m.via });
     });
     return list.sort((a, b) => a.best.distance - b.best.distance);
-  }, [results, sens, photoById, refDescs, negDescs, confirmed]);
+  }, [deferredResults, sens, photoById, refDescs, negDescs, confirmed, smartGroup]);
 
   // "Me" / "Not me": the closest face in that photo becomes a positive or negative example.
   const bestFaceOf = (id: string): FaceObs | null => {
     const r = results.get(id);
     if (!r?.faces.length) return null;
+    const m = matches.find((x) => x.photo.id === id);
+    if (m) { const f = r.faces.find((x) => x.box === m.best.box); if (f) return f; }
     return r.faces.reduce((a, b) => (scoreFace(b.descriptor, refDescs, negDescs) < scoreFace(a.descriptor, refDescs, negDescs) ? b : a));
   };
   const markMe = (id: string) => {
@@ -658,6 +672,10 @@ export default function App() {
                   <div>
                     <h2>Your matching photos</h2>
                     <p className="muted small">Scores are similarity indicators, not identity verification. Tap <b>✓ Me</b> or <b>✕ Not me</b> on any photo — the search learns from your answers and updates instantly.</p>
+                    <label className="smart-toggle small" title="Like Google Photos: faces that closely match several of your confident matches are added to your face group, and outfit colour helps with borderline faces.">
+                      <input type="checkbox" checked={smartGroup} onChange={(e) => { setSmartGroup(e.target.checked); try { localStorage.setItem('apf.smart', e.target.checked ? '1' : '0'); } catch { /* ignore */ } }} />
+                      <span>Smart grouping (Google Photos-style)</span>
+                    </label>
                     {(confirmed.size > 0 || rejected.size > 0) && <p className="learn-note small">Learning from {confirmed.size} confirmed and {rejected.size} rejected photo(s).</p>}
                   </div>
                   <div className="controls">
@@ -832,7 +850,7 @@ function Tile(props: ItemProps) {
     <div className={`tile ${checked ? 'selected' : ''}`}>
       <button className="tile-img" onClick={props.onOpen} aria-label={`Preview ${photo.name}`}>
         {src ? <img src={src} alt={photo.name} loading="lazy" onError={onError} /> : <div className="noimg">No preview</div>}
-        <span className={`badge badge-${band}`}>{m.confirmed ? '✓ Confirmed' : `${similarityPercent(best.distance)}% · ${BAND_LABEL[band]}`}</span>
+        <span className={`badge badge-${band}`}>{m.confirmed ? '✓ Confirmed' : `${similarityPercent(best.distance)}% · ${BAND_LABEL[band]}`}</span>{VIA_LABEL[m.via] && <span className="via-tag" title={VIA_TITLE[m.via]}>{VIA_LABEL[m.via]}</span>}
         {m.faceCount > 1 && <span className="faces-pill">👥 {m.faceCount}</span>}
       </button>
       <label className="tile-check">
@@ -863,7 +881,7 @@ function Row(props: ItemProps) {
       </button>
       <span className="row-name" title={photo.name}>{photo.name}</span>
       <span className="row-path" title={photo.folderPath}>📁 {photo.folderPath}</span>
-      <span><span className={`badge inline badge-${band}`}>{m.confirmed ? '✓ Confirmed' : `${similarityPercent(best.distance)}% · ${BAND_LABEL[band]}`}</span></span>
+      <span><span className={`badge inline badge-${band}`}>{m.confirmed ? '✓ Confirmed' : `${similarityPercent(best.distance)}% · ${BAND_LABEL[band]}`}</span>{VIA_LABEL[m.via] && <span className="via-tag" title={VIA_TITLE[m.via]}>{VIA_LABEL[m.via]}</span>}</span>
       <span className="row-faces">{m.faceCount}</span>
       <span className="row-actions">
         <Feedback m={m} onMe={props.onMe} onNotMe={props.onNotMe} />
@@ -872,6 +890,12 @@ function Row(props: ItemProps) {
     </div>
   );
 }
+
+const VIA_LABEL: Partial<Record<MatchSource, string>> = { group: '👥 Face group', outfit: '👕 Outfit match' };
+const VIA_TITLE: Partial<Record<MatchSource, string>> = {
+  group: 'Closely matches several of your confident matches (found the way Google Photos builds face groups).',
+  outfit: 'Borderline face, but the outfit matches your other photos from the event. Please check.',
+};
 
 function PreviewModal(props: { photo: PhotoItem; result?: Result; sens: typeof SENSITIVITY_PRESETS.balanced; refDescs: Float32Array[]; negDescs: Float32Array[]; checked: boolean; onToggle: () => void; onDownload: () => void; onClose: () => void; client: GraphClient | null }) {
   const { photo, result, sens } = props;

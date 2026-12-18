@@ -54,6 +54,8 @@ export interface ReferenceQuality {
 }
 export interface ReferenceFace {
   descriptor: Float32Array;
+  /** Extra descriptors of the same face (mirror image) — matches selfies taken mirrored or not. */
+  extra?: Float32Array[];
   faceCount: number;
   preview: string; // data URL of the cropped face, for display only
   quality: ReferenceQuality;
@@ -124,8 +126,21 @@ export async function extractReference(canvas: HTMLCanvasElement): Promise<Refer
   if (yaw > 0.35) tips.push('Turn your face straight to the camera.');
   if (Math.min(box.width, box.height) < 110) tips.push('Move closer — your face is small in the photo.');
   if (results.length > 1) tips.push('Use a photo with only you in it.');
+  // Test-time augmentation: the mirror image of the face gives a second, slightly different
+  // descriptor. Webcam/phone selfies are often mirrored, event photos never are.
+  const extra: Float32Array[] = [];
+  try {
+    const m = document.createElement('canvas');
+    m.width = canvas.width; m.height = canvas.height;
+    const mc = m.getContext('2d')!;
+    mc.translate(m.width, 0); mc.scale(-1, 1); mc.drawImage(canvas, 0, 0);
+    const mr = await faceapi.detectAllFaces(m, detectorOptions(0.5)).withFaceLandmarks().withFaceDescriptors();
+    if (mr.length) extra.push(mr.reduce((a, b) => (b.detection.box.area > a.detection.box.area ? b : a)).descriptor);
+    m.width = m.height = 0;
+  } catch { /* optional */ }
   return {
     descriptor: main.descriptor,
+    extra,
     faceCount: results.length,
     preview: c.toDataURL('image/jpeg', 0.85),
     quality: { level: tips.length ? 'fair' : 'good', tips },
@@ -136,9 +151,69 @@ export interface FaceObs {
   descriptor: Float32Array;
   box: { x: number; y: number; width: number; height: number }; // relative 0..1
   score: number;
+  /** Colour histogram of the clothing just below the face (for the outfit cue), if visible. */
+  clothing?: Float32Array;
 }
 
 type Det = { descriptor: Float32Array; x: number; y: number; w: number; h: number; score: number; tile: boolean };
+
+/** Head tilt (roll) in degrees, from the eye centres. */
+function rollOf(lm: faceapi.FaceLandmarks68): number {
+  const c = (pts: { x: number; y: number }[]) => ({ x: pts.reduce((a, p) => a + p.x, 0) / pts.length, y: pts.reduce((a, p) => a + p.y, 0) / pts.length });
+  const l = c(lm.getLeftEye()), r = c(lm.getRightEye());
+  return (Math.atan2(r.y - l.y, r.x - l.x) * 180) / Math.PI;
+}
+
+/**
+ * Face alignment for tilted heads (very common in group photos): rotate the face upright and
+ * describe it again. Recognition models are trained on upright faces, so this gives a cleaner
+ * descriptor — the same step FaceNet/ArcFace pipelines do before embedding.
+ */
+async function uprightDescriptor(src: HTMLCanvasElement, b: { x: number; y: number; width: number; height: number }, roll: number) {
+  const side = Math.max(b.width, b.height) * 2.2;
+  const cx = b.x + b.width / 2, cy = b.y + b.height / 2;
+  const out = Math.min(320, Math.max(160, Math.round(side)));
+  const c = document.createElement('canvas');
+  c.width = c.height = out;
+  const ctx = c.getContext('2d')!;
+  ctx.translate(out / 2, out / 2);
+  ctx.rotate((-roll * Math.PI) / 180);
+  const k = out / side;
+  ctx.drawImage(src, cx - side / 2, cy - side / 2, side, side, -out / 2, -out / 2, side * k, side * k);
+  const r = await faceapi.detectSingleFace(c, detectorOptions(0.3)).withFaceLandmarks().withFaceDescriptor();
+  c.width = c.height = 0;
+  return r?.descriptor;
+}
+
+/**
+ * Hue/saturation histogram of the area just below the face (shirt / top). 8 hues × 3 saturation
+ * levels + 4 grey levels, normalised. Hue-based, so it copes with lighting changes better than RGB.
+ */
+function clothingHistogram(canvas: HTMLCanvasElement, d: Det): Float32Array | undefined {
+  const x0 = Math.max(0, d.x - d.w * 0.3), x1 = Math.min(canvas.width, d.x + d.w * 1.3);
+  const y0 = Math.min(canvas.height, d.y + d.h * 1.35), y1 = Math.min(canvas.height, d.y + d.h * 2.8);
+  if (x1 - x0 < d.w * 0.8 || y1 - y0 < d.h * 0.5) return undefined; // body not in the photo
+  const S = 24;
+  const t = document.createElement('canvas');
+  t.width = t.height = S;
+  const ctx = t.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(canvas, x0, y0, x1 - x0, y1 - y0, 0, 0, S, S);
+  const px = ctx.getImageData(0, 0, S, S).data;
+  const h = new Float32Array(28);
+  for (let i = 0; i < px.length; i += 4) {
+    const r = px[i] / 255, g = px[i + 1] / 255, b = px[i + 2] / 255;
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), c = mx - mn;
+    const sat = mx ? c / mx : 0;
+    if (sat < 0.18 || mx < 0.12) { h[24 + Math.min(3, Math.floor(mx * 4))] += 1; continue; }
+    let hue = mx === r ? ((g - b) / c) % 6 : mx === g ? (b - r) / c + 2 : (r - g) / c + 4;
+    if (hue < 0) hue += 6;
+    h[Math.min(7, Math.floor((hue / 6) * 8)) * 3 + Math.min(2, Math.floor(((sat - 0.18) / 0.82) * 3))] += 1;
+  }
+  const n = S * S;
+  for (let i = 0; i < h.length; i++) h[i] /= n;
+  t.width = t.height = 0;
+  return h;
+}
 
 async function detectOn(input: HTMLCanvasElement, minConfidence: number) {
   return faceapi.detectAllFaces(input, detectorOptions(minConfidence)).withFaceLandmarks().withFaceDescriptors();
@@ -163,13 +238,18 @@ export async function analysePhoto(canvas: HTMLCanvasElement, thorough = true): 
   await loadFaceModels();
   const W = canvas.width, H = canvas.height;
   const dets: Det[] = [];
-  const add = (res: Awaited<ReturnType<typeof detectOn>>, ox: number, oy: number, tile: boolean) => {
+  const add = async (res: Awaited<ReturnType<typeof detectOn>>, src: HTMLCanvasElement, ox: number, oy: number, tile: boolean) => {
     for (const r of res) {
       const b = r.detection.box;
-      dets.push({ descriptor: r.descriptor, x: b.x + ox, y: b.y + oy, w: b.width, h: b.height, score: r.detection.score, tile });
+      let descriptor = r.descriptor;
+      const roll = rollOf(r.landmarks);
+      if (Math.abs(roll) > 12 && Math.min(b.width, b.height) >= 36) {
+        try { descriptor = (await uprightDescriptor(src, b, roll)) ?? descriptor; } catch { /* keep original */ }
+      }
+      dets.push({ descriptor, x: b.x + ox, y: b.y + oy, w: b.width, h: b.height, score: r.detection.score, tile });
     }
   };
-  add(await detectOn(canvas, 0.3), 0, 0, false);
+  await add(await detectOn(canvas, 0.3), canvas, 0, 0, false);
   // Look closer only where it can help: group shots, small faces, or nothing found at all.
   const needsCloserLook = dets.length === 0 || dets.length >= 6 || dets.some((d) => Math.max(d.w, d.h) < Math.max(W, H) * 0.06);
   if (thorough && needsCloserLook && Math.max(W, H) >= 900) {
@@ -180,7 +260,7 @@ export async function analysePhoto(canvas: HTMLCanvasElement, thorough = true): 
         tileCanvas.width = t.w;
         tileCanvas.height = t.h;
         tileCanvas.getContext('2d')!.drawImage(canvas, t.x, t.y, t.w, t.h, 0, 0, t.w, t.h);
-        add(await detectOn(tileCanvas, 0.35), t.x, t.y, true);
+        await add(await detectOn(tileCanvas, 0.35), tileCanvas, t.x, t.y, true);
         await new Promise((r) => setTimeout(r, 0));
       }
     }
@@ -195,5 +275,5 @@ export async function analysePhoto(canvas: HTMLCanvasElement, thorough = true): 
     kept.push(d);
   }
   await new Promise((r) => setTimeout(r, 0));
-  return kept.map((d) => ({ descriptor: d.descriptor, score: d.score, box: { x: d.x / W, y: d.y / H, width: d.w / W, height: d.h / H } }));
+  return kept.map((d) => ({ descriptor: d.descriptor, score: d.score, clothing: clothingHistogram(canvas, d), box: { x: d.x / W, y: d.y / H, width: d.w / W, height: d.h / H } }));
 }

@@ -237,3 +237,5 @@ h3 { font-size: 17px; }
 .quality ul { margin: 4px 0; padding-left: 18px; }
 .footer-banner { padding-bottom: 22px; }
 .footer-banner img { display: block; width: 100%; max-width: 1240px; margin: 0 auto; border-radius: 8px; height: auto; }
+.smart-toggle { display: inline-flex; align-items: center; gap: 6px; color: var(--navy-800, #12305c); cursor: pointer; margin-right: 12px; }
+.via-tag { display: inline-block; margin-left: 6px; padding: 2px 8px; border-radius: 999px; background: #eef3fb; color: #1d3f72; font-size: 11.5px; font-weight: 600; white-space: nowrap; }
