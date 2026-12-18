@@ -1,0 +1,31 @@
+{
+  "name": "ai-photo-finder",
+  "version": "1.0.0",
+  "description": "AI Photo Finder — employees sign in with Microsoft 365 and find their event photos in a SharePoint folder using on-device face matching.",
+  "scripts": {
+    "postinstall": "node scripts/copy-models.mjs",
+    "dev": "vite",
+    "build": "tsc --noEmit -p . && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@azure/msal-browser": "^5.32.0",
+    "@vladmandic/face-api": "^1.7.15",
+    "jszip": "^3.10.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.33",
+    "@types/react-dom": "^18.3.7",
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  },
+  "private": true,
+  "type": "module"
+}
