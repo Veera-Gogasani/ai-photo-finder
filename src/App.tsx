@@ -49,7 +49,10 @@ export default function App() {
   // Learning from the employee's corrections (session memory only).
   const [confirmed, setConfirmed] = useState<Map<string, Float32Array>>(new Map());
   const [rejected, setRejected] = useState<Map<string, Float32Array[]>>(new Map());
-  const [viewMode, setViewMode] = useState<'grid' | 'list'>(() => { try { return (localStorage.getItem('apf.view') as 'grid' | 'list') || 'grid'; } catch { return 'grid'; } });
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>(() => { try { return (localStorage.getItem('apf.view2') as 'grid' | 'list') || 'list'; } catch { return 'list'; } });
+  type SortKey = 'match' | 'name' | 'folder' | 'faces';
+  const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: 'match', dir: -1 });
+  const sortBy = (key: SortKey) => setSort((s0) => (s0.key === key ? { key, dir: (s0.dir * -1) as 1 | -1 } : { key, dir: key === 'match' || key === 'faces' ? -1 : 1 }));
   const [thorough, setThorough] = useState(true);
   const [refBusy, setRefBusy] = useState(false);
   const [refError, setRefError] = useState('');
@@ -311,12 +314,21 @@ export default function App() {
     setSelected((prev) => { const n = new Set(prev); n.delete(id); return n; });
     setToast('Removed. Similar-looking faces will be filtered out.');
   };
-  const setView = (v: 'grid' | 'list') => { setViewMode(v); try { localStorage.setItem('apf.view', v); } catch { /* ignore */ } };
+  const setView = (v: 'grid' | 'list') => { setViewMode(v); try { localStorage.setItem('apf.view2', v); } catch { /* ignore */ } };
   const pct = (m: Match) => (m.confirmed ? 100 : similarityPercent(m.best.distance));
-  const visible = filter === 'all' ? matches
+  const filtered = filter === 'all' ? matches
     : filter === 'p70' ? matches.filter((m) => pct(m) >= 70)
     : filter === 'p90' ? matches.filter((m) => pct(m) >= 90)
     : matches.filter((m) => m.band === filter);
+  const coll = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const visible = [...filtered].sort((a, b) => {
+    const k = sort.key;
+    const v = k === 'match' ? pct(a) - pct(b) || b.best.distance - a.best.distance
+      : k === 'faces' ? a.faceCount - b.faceCount
+      : k === 'name' ? coll.compare(a.photo.name, b.photo.name)
+      : coll.compare(a.photo.folderPath, b.photo.folderPath) || coll.compare(a.photo.name, b.photo.name);
+    return v * sort.dir;
+  });
   const pctCounts = { p70: matches.filter((m) => pct(m) >= 70).length, p90: matches.filter((m) => pct(m) >= 90).length };
   const counts = useMemo(() => {
     const c = { strong: 0, likely: 0, review: 0 };
@@ -601,6 +613,18 @@ export default function App() {
                       <button className={viewMode === 'grid' ? 'on' : ''} onClick={() => setView('grid')} aria-pressed={viewMode === 'grid'}>▦ Grid</button>
                       <button className={viewMode === 'list' ? 'on' : ''} onClick={() => setView('list')} aria-pressed={viewMode === 'list'}>☰ List</button>
                     </div>
+                    <label className="small">Sort{' '}
+                      <select value={`${sort.key}:${sort.dir}`} onChange={(e) => { const [k, d] = e.target.value.split(':'); setSort({ key: k as SortKey, dir: Number(d) as 1 | -1 }); }}>
+                        <option value="match:-1">Match: highest first</option>
+                        <option value="match:1">Match: lowest first</option>
+                        <option value="name:1">File name: A → Z</option>
+                        <option value="name:-1">File name: Z → A</option>
+                        <option value="folder:1">Folder: A → Z</option>
+                        <option value="folder:-1">Folder: Z → A</option>
+                        <option value="faces:-1">Faces: most first</option>
+                        <option value="faces:1">Faces: fewest first</option>
+                      </select>
+                    </label>
                     <label className="small">Sensitivity{' '}
                       <select value={preset} onChange={(e) => setPreset(e.target.value as Preset)}>
                         <option value="strict">Strict</option>
@@ -647,7 +671,14 @@ export default function App() {
                 ) : (
                   <div className="list" role="table" aria-label="Matching photos">
                     <div className="list-head" role="row">
-                      <span /><span>Photo</span><span>File name</span><span>Folder</span><span>Match</span><span>Faces</span><span>Actions</span>
+                      <span />
+                      <span>Photo</span>
+                      {([['name', 'File name'], ['folder', 'Folder'], ['match', 'Match'], ['faces', 'Faces']] as const).map(([k, label]) => (
+                        <button key={k} className={`sort-h ${sort.key === k ? 'on' : ''}`} onClick={() => sortBy(k)} aria-sort={sort.key === k ? (sort.dir === 1 ? 'ascending' : 'descending') : 'none'}>
+                          {label} <span className="arrow">{sort.key === k ? (sort.dir === 1 ? '▲' : '▼') : '↕'}</span>
+                        </button>
+                      ))}
+                      <span>Actions</span>
                     </div>
                     {visible.map((m) => (
                       <Row key={m.photo.id} m={m} checked={selected.has(m.photo.id)}
