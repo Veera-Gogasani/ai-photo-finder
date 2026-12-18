@@ -19,7 +19,7 @@ interface Match { photo: PhotoItem; best: FaceHit; band: MatchBand; faceCount: n
 
 const MOCK = import.meta.env.DEV && new URLSearchParams(window.location.search).has('mock');
 
-const BAND_LABEL: Record<MatchBand, string> = { strong: 'Strong match', likely: 'Likely match', review: 'Needs review', none: 'No match' };
+const BAND_LABEL: Record<MatchBand, string> = { strong: 'Strong match', likely: 'Likely match', review: 'To check', none: 'No match' };
 
 export default function App() {
   const [cfg, setCfg] = useState<AppConfig | null>(null);
@@ -304,6 +304,9 @@ export default function App() {
     deferredResults.forEach((r, id) => {
       const conf = confirmed.get(id);
       r.faces.forEach((f, i) => {
+        const isConf = !!conf && f.descriptor === conf;
+        // Weak detections are usually patterns, decorations or blurred background — not faces.
+        if (!isConf && (f.score < 0.5 || Math.min(f.box.width, f.box.height) <= 0)) return;
         faces.push({ photoId: id, index: i, descriptor: f.descriptor, clothing: f.clothing });
         if (conf && f.descriptor === conf) confIdx.set(id, i);
       });
@@ -346,7 +349,8 @@ export default function App() {
   };
   const setView = (v: 'grid' | 'list') => { setViewMode(v); try { localStorage.setItem('apf.view2', v); } catch { /* ignore */ } };
   const pct = (m: Match) => (m.confirmed ? 100 : similarityPercent(m.best.distance));
-  const filtered = filter === 'all' ? matches
+  // Default view shows only confident matches; weak ones live in "To check".
+  const filtered = filter === 'all' ? matches.filter((m) => m.band !== 'review')
     : filter === 'p70' ? matches.filter((m) => pct(m) >= 70)
     : filter === 'p90' ? matches.filter((m) => pct(m) >= 90)
     : matches.filter((m) => m.band === filter);
@@ -428,14 +432,21 @@ export default function App() {
     return secs > 90 ? ` · about ${Math.round(secs / 60)} min left` : secs > 0 ? ` · about ${secs}s left` : '';
   })();
 
+  const stepState = (n: 1 | 2 | 3) => {
+    const done = n === 1 ? connected : n === 2 ? !!reference : searchDone;
+    const locked = n === 2 ? !connected : n === 3 ? !reference || !connected : false;
+    return done ? 'done' : locked ? 'locked' : 'active';
+  };
+  const confident = counts.strong + counts.likely;
+
   return (
     <div className="app">
       <header className="topbar">
         <div className="brand">
-          <span className="logo" aria-hidden="true">◎</span>
+          <span className="logo" aria-hidden="true"><Brackets /><span className="logo-dot" /></span>
           <div>
             <div className="brand-name">{cfg?.appName ?? 'AI Photo Finder'}</div>
-            <div className="brand-sub">Find your event photos in seconds</div>
+            <div className="brand-sub">{folder?.name ?? 'VYBE 2026'} event photos</div>
           </div>
         </div>
         {account && (
@@ -447,326 +458,348 @@ export default function App() {
         )}
       </header>
 
-      <main className="container">
-        {phase === 'setup' && cfg && (
-          <section className="card setup">
+      {phase === 'setup' && cfg && (
+        <main className="container">
+          <section className="panel setup">
             <h2>Administrator setup required</h2>
             <p>This deployment is missing the following settings:</p>
             <ul>{missingConfig(cfg).map((m) => <li key={m}>{m}</li>)}</ul>
             <p>See <b>docs/ADMIN_SETUP.md</b> in the repository for the Microsoft Entra ID registration steps.</p>
           </section>
-        )}
+        </main>
+      )}
 
-        {phase !== 'setup' && (
-          <>
-            <section className="hero">
-              <h1>Find My Event Photos</h1>
-              <p>{cfg?.photoFolderLink
-                ? <>Get the event photos, add a selfie, and we'll search every folder of <b>{folder?.name ?? 'VYBE 2026'}</b> for photos of you — right on your device.</>
-                : <>Sign in with your company Microsoft 365 account, add a selfie, and we'll search every folder of <b>{folder?.name ?? 'VYBE 2026'}</b> for photos of you.</>}</p>
-            </section>
-
-            <section className="steps">
-              {/* Step 1 */}
-              <div className={`card step ${connected ? 'done' : ''}`}>
-                <div className="step-no">1</div>
-                <h3>Choose your photos</h3>
-                {connected ? (
-                  <>
-                    <div className="status ok">● {source === 'local' ? 'Using photos from this device:' : source === 'cloud' ? 'Connected to shared folder' : 'Connected to'} <b>{folder?.name}</b></div>
-                    <p className="muted">
-                      {indexing
-                        ? `Indexing folders… ${crawl?.foldersScanned ?? 0} folder(s) scanned, ${photos.length} photo(s) found`
-                        : `${photos.length.toLocaleString()} photo(s) in ${crawl?.foldersScanned ?? 1} folder(s)`}
-                    </p>
-                    {indexing && <div className="bar"><span className="bar-indeterminate" /></div>}
-                    <button className="link small" onClick={() => { setPhase('signedOut'); setSource(null); setPhotos([]); setFolder(null); setResults(new Map()); setSelected(new Set()); setProcessed(0); setSearchDone(false); }}>Change photo source</button>
-                  </>
-                ) : (
-                  <>
-                    <div className="src-tabs" role="tablist" aria-label="Photo source">
-                      {([
-                        ['folder', 'Event folder'],
-                        ['sharepoint', 'Company SharePoint'],
-                        ['device', 'My device'],
-                      ] as const).map(([k, label]) => (
-                        <button key={k} role="tab" aria-selected={srcTab === k} className={`src-tab ${srcTab === k ? 'active' : ''}`} onClick={() => setSrcTab(k)}>
-                          {label}{k === 'folder' && <span className="src-default">Default</span>}
-                        </button>
-                      ))}
-                    </div>
-
-                    {srcTab === 'folder' && cfg?.photoApiUrl && (
-                      <>
-                        <p className="muted small">Photos load straight from the shared <b>VYBE 2026</b> folder — no download, no sign-in.</p>
-                        <button className="btn btn-primary btn-lg" onClick={connectCloud} disabled={cloudState === 'loading'}>
-                          {cloudState === 'loading' ? 'Loading event photos…' : 'Load event photos'}
-                        </button>
-                        {cloudState === 'unavailable' && <div className="alert alert-warn">The shared folder isn't available right now. Use the download option below instead.</div>}
-                        <div className="or"><span>or download</span></div>
-                      </>
-                    )}
-                    {srcTab === 'folder' && (
-                      <>
-                        <ol className="howto">
-                          <li>Click <b>Open the photo folder</b> → <b>Download</b>, then unzip the file.</li>
-                          <li>Click <b>Browse folder</b> and pick the unzipped folder.</li>
-                        </ol>
-                        {folderLink ? (
-                          <a className="btn btn-primary btn-lg" href={folderLink} target="_blank" rel="noreferrer" style={{ marginBottom: 8 }}>Open the photo folder ↗</a>
-                        ) : (
-                          <div className="alert alert-warn">No photo folder link is set yet. Add one below.</div>
-                        )}
-                        <button className="btn btn-primary" style={{ width: '100%' }} onClick={() => folderInputRef.current?.click()}>Browse folder</button>
-                        <details className="change-src" open={!folderLink}>
-                          <summary>Use a different folder link</summary>
-                          <p className="muted small">Paste a shared OneDrive, SharePoint or Google Drive folder link. It is saved on this device only.</p>
-                          <div className="inline-form">
-                            <input type="url" placeholder="https://1drv.ms/f/…" value={linkDraft} onChange={(e) => setLinkDraft(e.target.value)} aria-label="Folder link" />
-                            <button className="btn btn-outline" onClick={saveFolderLink}>Save</button>
-                          </div>
-                          {customLink && <button className="link small" onClick={resetFolderLink}>Reset to the default event folder</button>}
-                        </details>
-                      </>
-                    )}
-
-                    {srcTab === 'sharepoint' && (
-                      <>
-                        <p className="muted small">Search the company SharePoint folder directly, with no download. Uses the official Microsoft sign-in page. Needs one-time IT approval of this app.</p>
-                        <button className="btn btn-primary btn-lg" onClick={connect} disabled={phase === 'connecting'}>
-                          {phase === 'connecting' ? 'Connecting…' : 'Connect to Company SharePoint'}
-                        </button>
-                        {phase === 'connecting' && <p className="muted small">{message}</p>}
-                        {authError && <div className="alert alert-warn">{authError}</div>}
-                        <details className="change-src">
-                          <summary>Use a different SharePoint folder</summary>
-                          <p className="muted small">Paste the SharePoint or OneDrive for Business folder link. It is saved on this device only.</p>
-                          <div className="inline-form">
-                            <input type="url" placeholder="https://<company>.sharepoint.com/…" value={spDraft} onChange={(e) => setSpDraft(e.target.value)} aria-label="SharePoint folder link" />
-                            <button className="btn btn-outline" onClick={saveSpLink}>Save</button>
-                          </div>
-                          {customSp && <button className="link small" onClick={resetSpLink}>Reset to the default SharePoint folder</button>}
-                        </details>
-                      </>
-                    )}
-
-                    {srcTab === 'device' && (
-                      <>
-                        <p className="muted small">Pick a folder (with all sub-folders) or individual photos already on this computer or phone.</p>
-                        <div className="btn-row">
-                          <button className="btn btn-primary" style={{ flex: 1 }} onClick={() => folderInputRef.current?.click()}>Browse folder</button>
-                          <button className="btn btn-outline" onClick={() => filesInputRef.current?.click()}>Select photos</button>
-                        </div>
-                      </>
-                    )}
-                    <p className="muted small">{srcTab === 'sharepoint' ? 'Photos are read with your own Microsoft 365 permissions.' : 'Photos stay on your device; nothing is uploaded.'}</p>
-                    <input ref={folderInputRef} type="file" hidden multiple
-                      {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
-                      onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />
-                    <input ref={filesInputRef} type="file" hidden multiple accept="image/*,.heic,.heif"
-                      onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />
-                  </>
-                )}
-                {phase === 'denied' && <div className="alert alert-error"><b>Access denied.</b> {message} <button className="link" onClick={() => setPhase('signedOut')}>Use a downloaded folder instead</button></div>}
-                {phase === 'error' && <div className="alert alert-error">{message} <button className="link" onClick={() => setPhase('signedOut')}>Try again or use a downloaded folder</button></div>}
+      {phase !== 'setup' && (
+        <>
+          <section className="hero">
+            <div className="hero-inner">
+              <div className="hero-copy">
+                <h1>Find every photo you're in.</h1>
+                <p>Add a selfie and we'll look through all {photos.length ? photos.length.toLocaleString() : ''} photos of <b>{folder?.name ?? 'VYBE 2026'}</b>, including group shots, and show only the ones with your face. Matching runs on your device.</p>
               </div>
+              <ol className="hero-rail" aria-label="Progress">
+                <li className={stepState(1)}><span className="rail-dot" />Photos{connected && photos.length ? <em>{photos.length.toLocaleString()}</em> : null}</li>
+                <li className={stepState(2)}><span className="rail-dot" />Your face{references.length ? <em>{references.length} photo{references.length > 1 ? 's' : ''}</em> : null}</li>
+                <li className={stepState(3)}><span className="rail-dot" />Search{searching ? <em>{progressPct}%</em> : searchDone ? <em>{confident} found</em> : null}</li>
+              </ol>
+            </div>
+          </section>
 
-              {/* Step 2 */}
-              <div className={`card step ${reference ? 'done' : ''} ${!connected ? 'locked' : ''}`}>
-                <div className="step-no">2</div>
-                <h3>Add your reference photo</h3>
-                {references.length > 0 && (
-                  <div className="refs">
-                    {references.map((r, i) => (
-                      <div className="ref-chip" key={i}>
-                        <img src={r.preview} alt={`Reference ${i + 1}`} />
-                        <button className="ref-x" aria-label="Remove this reference photo" onClick={() => setReferences((prev) => prev.filter((_, j) => j !== i))}>✕</button>
-                      </div>
-                    ))}
-                    <div className="status ok">● {references.length} reference photo{references.length > 1 ? 's' : ''}</div>
-                  </div>
-                )}
-                {references.length > 0 && (() => {
-                  const last = references[references.length - 1].quality;
-                  return last.level === 'good'
-                    ? <div className="quality good">✓ Great photo — clear, well lit and facing the camera.</div>
-                    : <div className="quality fair"><b>Usable, but it could be better:</b><ul>{last.tips.map((t) => <li key={t}>{t}</li>)}</ul>Retake it, or add another photo for better accuracy.</div>;
-                })()}
-                {references.length < 3 && (
-                  <>
-                    {references.length === 0 ? (
-                      <div className="tips">
-                        <div className="tips-title">For the best results</div>
-                        <ul>
-                          <li>☀️ Face a window or light — no strong shadows</li>
-                          <li>🙂 Look straight at the camera, face filling the oval</li>
-                          <li>🕶️ Remove sunglasses, mask or cap</li>
-                          <li>👤 Only you in the photo</li>
-                          <li>📸 Tip: add 2–3 photos (front, slight left, slight right)</li>
-                        </ul>
-                      </div>
+          <main className={`workspace ${searchDone && matches.length ? 'has-results' : ''}`}>
+            <aside className="setup-col">
+              <div className="stepper">
+                {/* Step 1 */}
+                <section className={`step ${stepState(1)}`}>
+                  <div className="step-mark">{connected ? '✓' : '1'}</div>
+                  <div className="step-body">
+                    <h3>Choose the photos</h3>
+                    {connected ? (
+                      <>
+                        <p className="status ok">{source === 'local' ? 'Photos from this device' : source === 'cloud' ? 'Shared event folder' : 'Company SharePoint'}: <b>{folder?.name}</b></p>
+                        <p className="muted small">
+                          {indexing
+                            ? `Indexing… ${crawl?.foldersScanned ?? 0} folder(s), ${photos.length} photo(s) so far`
+                            : `${photos.length.toLocaleString()} photos in ${crawl?.foldersScanned ?? 1} folder(s)`}
+                        </p>
+                        {indexing && <div className="bar"><span className="bar-indeterminate" /></div>}
+                        <button className="link small" onClick={() => { setPhase('signedOut'); setSource(null); setPhotos([]); setFolder(null); setResults(new Map()); setSelected(new Set()); setProcessed(0); setSearchDone(false); }}>Change photo source</button>
+                      </>
                     ) : (
-                      <p className="muted">Optional: add {3 - references.length} more photo{3 - references.length > 1 ? 's' : ''} — a slightly different angle, or with/without glasses — to find more of your photos.</p>
+                      <>
+                        <div className="src-tabs" role="tablist" aria-label="Photo source">
+                          {([
+                            ['folder', 'Event folder'],
+                            ['sharepoint', 'SharePoint'],
+                            ['device', 'My device'],
+                          ] as const).map(([k, label]) => (
+                            <button key={k} role="tab" aria-selected={srcTab === k} className={`src-tab ${srcTab === k ? 'active' : ''}`} onClick={() => setSrcTab(k)}>{label}</button>
+                          ))}
+                        </div>
+
+                        {srcTab === 'folder' && cfg?.photoApiUrl && (
+                          <>
+                            <p className="muted small">Opens the shared <b>VYBE 2026</b> folder directly. No download or sign-in needed.</p>
+                            <button className="btn btn-primary btn-lg" onClick={connectCloud} disabled={cloudState === 'loading'}>
+                              {cloudState === 'loading' ? 'Loading event photos…' : 'Load event photos'}
+                            </button>
+                            {cloudState === 'unavailable' && <div className="alert alert-warn">The shared folder isn't available right now. Download it instead, using the steps below.</div>}
+                            <div className="or"><span>or use a downloaded copy</span></div>
+                          </>
+                        )}
+                        {srcTab === 'folder' && (
+                          <>
+                            <ol className="howto">
+                              <li>Open the photo folder, click <b>Download</b>, then unzip it.</li>
+                              <li>Click <b>Browse folder</b> and pick the unzipped folder.</li>
+                            </ol>
+                            <div className="btn-row">
+                              {folderLink
+                                ? <a className="btn btn-outline" href={folderLink} target="_blank" rel="noreferrer">Open photo folder ↗</a>
+                                : <div className="alert alert-warn">No photo folder link is set yet. Add one below.</div>}
+                              <button className="btn btn-outline" onClick={() => folderInputRef.current?.click()}>Browse folder</button>
+                            </div>
+                            <details className="change-src" open={!folderLink}>
+                              <summary>Use a different folder link</summary>
+                              <p className="muted small">Paste a shared OneDrive, SharePoint or Google Drive folder link. It's saved on this device only.</p>
+                              <div className="inline-form">
+                                <input type="url" placeholder="https://1drv.ms/f/…" value={linkDraft} onChange={(e) => setLinkDraft(e.target.value)} aria-label="Folder link" />
+                                <button className="btn btn-outline" onClick={saveFolderLink}>Save</button>
+                              </div>
+                              {customLink && <button className="link small" onClick={resetFolderLink}>Reset to the event folder</button>}
+                            </details>
+                          </>
+                        )}
+
+                        {srcTab === 'sharepoint' && (
+                          <>
+                            <p className="muted small">Search the company SharePoint folder with your Microsoft 365 sign-in. Needs one-time IT approval of this app.</p>
+                            <button className="btn btn-primary btn-lg" onClick={connect} disabled={phase === 'connecting'}>
+                              {phase === 'connecting' ? 'Connecting…' : 'Connect to SharePoint'}
+                            </button>
+                            {phase === 'connecting' && <p className="muted small">{message}</p>}
+                            {authError && <div className="alert alert-warn">{authError}</div>}
+                            <details className="change-src">
+                              <summary>Use a different SharePoint folder</summary>
+                              <p className="muted small">Paste the SharePoint or OneDrive for Business folder link. It's saved on this device only.</p>
+                              <div className="inline-form">
+                                <input type="url" placeholder="https://<company>.sharepoint.com/…" value={spDraft} onChange={(e) => setSpDraft(e.target.value)} aria-label="SharePoint folder link" />
+                                <button className="btn btn-outline" onClick={saveSpLink}>Save</button>
+                              </div>
+                              {customSp && <button className="link small" onClick={resetSpLink}>Reset to the default SharePoint folder</button>}
+                            </details>
+                          </>
+                        )}
+
+                        {srcTab === 'device' && (
+                          <>
+                            <p className="muted small">Pick a folder (sub-folders included) or individual photos on this computer or phone. Nothing is uploaded.</p>
+                            <div className="btn-row">
+                              <button className="btn btn-primary" onClick={() => folderInputRef.current?.click()}>Browse folder</button>
+                              <button className="btn btn-outline" onClick={() => filesInputRef.current?.click()}>Select photos</button>
+                            </div>
+                          </>
+                        )}
+                        <input ref={folderInputRef} type="file" hidden multiple
+                          {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+                          onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />
+                        <input ref={filesInputRef} type="file" hidden multiple accept="image/*,.heic,.heif"
+                          onChange={(e) => { handleLocalFiles(e.target.files); e.target.value = ''; }} />
+                      </>
                     )}
-                    <div className="btn-row">
-                      <button className="btn btn-outline" disabled={!connected || refBusy} onClick={() => fileRef.current?.click()}>Upload Reference Photo</button>
-                      <button className="btn btn-outline" disabled={!connected || refBusy} onClick={takeSelfie}>Take a Selfie</button>
-                      <input ref={selfieRef} type="file" accept="image/*" capture="user" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) handleReference(f); e.target.value = ''; }} />
-                    </div>
+                    {phase === 'denied' && <div className="alert alert-error"><b>Access denied.</b> {message} <button className="link" onClick={() => setPhase('signedOut')}>Use a downloaded folder instead</button></div>}
+                    {phase === 'error' && <div className="alert alert-error">{message} <button className="link" onClick={() => setPhase('signedOut')}>Try again or use a downloaded folder</button></div>}
+                  </div>
+                </section>
+
+                {/* Step 2 */}
+                <section className={`step ${stepState(2)}`}>
+                  <div className="step-mark">{reference ? '✓' : '2'}</div>
+                  <div className="step-body">
+                    <h3>Show us your face</h3>
+                    {references.length > 0 && (
+                      <div className="refs">
+                        {references.map((r, i) => (
+                          <div className="ref-chip" key={i}>
+                            <span className="framed"><img src={r.preview} alt={`Reference ${i + 1}`} /><Brackets /></span>
+                            <button className="ref-x" aria-label="Remove this reference photo" onClick={() => setReferences((prev) => prev.filter((_, j) => j !== i))}>✕</button>
+                          </div>
+                        ))}
+                        {references.length < 3 && (
+                          <button className="ref-add" disabled={!connected || refBusy} onClick={() => fileRef.current?.click()} aria-label="Add another reference photo">+</button>
+                        )}
+                      </div>
+                    )}
+                    {references.length > 0 && (() => {
+                      const last = references[references.length - 1].quality;
+                      return last.level === 'good'
+                        ? <div className="quality good">✓ Clear, well lit and facing the camera.</div>
+                        : <div className="quality fair"><b>Usable, but could be clearer:</b><ul>{last.tips.map((t) => <li key={t}>{t}</li>)}</ul>Retake it, or add another photo.</div>;
+                    })()}
+                    {references.length === 0 && (
+                      <>
+                        <div className="selfie-frame" aria-hidden="true"><Brackets /><span className="selfie-oval" /></div>
+                        <ul className="tips">
+                          <li>Face a window or light, with no strong shadows</li>
+                          <li>Look straight at the camera</li>
+                          <li>No sunglasses, mask or cap, and only you in the photo</li>
+                        </ul>
+                      </>
+                    )}
+                    {references.length > 0 && references.length < 3 && (
+                      <p className="muted small">Optional: add {3 - references.length} more from a slightly different angle, or with/without glasses, to find more photos.</p>
+                    )}
+                    {references.length < 3 && (
+                      <div className="btn-row">
+                        <button className={`btn ${references.length ? 'btn-outline' : 'btn-primary'}`} disabled={!connected || refBusy} onClick={takeSelfie}>Take a selfie</button>
+                        <button className="btn btn-outline" disabled={!connected || refBusy} onClick={() => fileRef.current?.click()}>Upload photo</button>
+                      </div>
+                    )}
+                    <input ref={selfieRef} type="file" accept="image/*" capture="user" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) handleReference(f); e.target.value = ''; }} />
                     <input ref={fileRef} type="file" accept="image/*" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) handleReference(f); e.target.value = ''; }} />
                     {refBusy && <p className="muted small"><span className="spinner sm" /> Checking your photo…</p>}
                     {refError && <div className="alert alert-warn">{refError}</div>}
-                  </>
-                )}
-                {refBusy && references.length >= 3 && <p className="muted small"><span className="spinner sm" /> Checking your photo…</p>}
-              </div>
+                  </div>
+                </section>
 
-              {/* Step 3 */}
-              <div className={`card step ${searchDone ? 'done' : ''} ${!reference || !connected ? 'locked' : ''}`}>
-                <div className="step-no">3</div>
-                <h3>Search all folders</h3>
-                <div className="btn-row">
-                  {searching ? (
-                    <button className="btn btn-outline" onClick={() => abortRef.current?.abort()}>Stop search</button>
-                  ) : (
-                    <button className="btn btn-primary btn-lg" disabled={!reference || indexing || !photos.length} onClick={() => startSearch(false)}>
-                      {searchDone ? (results.size < photos.length ? 'Scan new photos' : '✓ All photos scanned') : 'Start Face Search'}
-                    </button>
-                  )}
-                </div>
-                {indexing && reference && <p className="muted small">Waiting for the folder index to finish…</p>}
-                <label className="toggle-row small">
-                  <input type="checkbox" checked={thorough} onChange={(e) => setThorough(e.target.checked)} disabled={searching} />
-                  <span><b>Group-photo mode</b> — after the quick scan, takes a closer look only at group photos to find small faces</span>
-                </label>
-                <p className="muted small">Your photo is compared with event photos on this device only. Face data is not uploaded or saved.</p>
-                {(searching || searchDone) && (
-                  <>
-                    <div className="bar"><span style={{ width: `${progressPct}%` }} /></div>
-                    <p className="muted small">
-                      <b>Quick scan:</b> {processed.toLocaleString()} of {photos.length.toLocaleString()} photos ({progressPct}%){phaseInfo?.phase === 'quick' ? eta : ''}
-                    </p>
-                    {phaseInfo?.phase === 'refine' && (
-                      <>
-                        <div className="bar"><span style={{ width: `${refinePct}%` }} /></div>
-                        <p className="muted small"><b>Group-photo close-ups:</b> {phaseInfo.done} of {phaseInfo.total}{eta} — matches keep appearing below</p>
-                      </>
+                {/* Step 3 */}
+                <section className={`step ${stepState(3)}`}>
+                  <div className="step-mark">{searchDone ? '✓' : '3'}</div>
+                  <div className="step-body">
+                    <h3>Search the photos</h3>
+                    {searching ? (
+                      <button className="btn btn-outline btn-lg" onClick={() => abortRef.current?.abort()}>Stop search</button>
+                    ) : (
+                      <button className="btn btn-primary btn-lg" disabled={!reference || indexing || !photos.length} onClick={() => startSearch(false)}>
+                        {searchDone ? (results.size < photos.length ? 'Scan new photos' : '✓ All photos scanned') : 'Find my photos'}
+                      </button>
                     )}
-                    {searching && <p className="muted small">💡 You can review and download matches while the scan continues.</p>}
-                    {searchDone && !searching && <button className="link small" onClick={() => startSearch(true)}>Re-scan all photos</button>}
-                  </>
+                    {indexing && reference && <p className="muted small">Waiting for the folder index to finish…</p>}
+                    {(searching || searchDone) && (
+                      <div className="progress">
+                        <div className="progress-line"><span>Quick scan</span><b>{processed.toLocaleString()} / {photos.length.toLocaleString()}</b></div>
+                        <div className="bar"><span style={{ width: `${progressPct}%` }} /></div>
+                        {phaseInfo?.phase === 'refine' && (
+                          <>
+                            <div className="progress-line"><span>Group-photo close-ups</span><b>{phaseInfo.done} / {phaseInfo.total}</b></div>
+                            <div className="bar"><span style={{ width: `${refinePct}%` }} /></div>
+                          </>
+                        )}
+                        {searching && <p className="muted small">{eta ? `${eta.replace(' · ', '')}. ` : ''}Matches appear on the right as they're found.</p>}
+                        {searchDone && !searching && <button className="link small" onClick={() => startSearch(true)}>Re-scan all photos</button>}
+                      </div>
+                    )}
+                    <details className="options">
+                      <summary>Search options</summary>
+                      <label className="toggle-row small">
+                        <input type="checkbox" checked={thorough} onChange={(e) => setThorough(e.target.checked)} disabled={searching} />
+                        <span><b>Group-photo close-ups</b>: take a second, closer look at crowded photos to find small faces</span>
+                      </label>
+                      <label className="toggle-row small">
+                        <input type="checkbox" checked={smartGroup} onChange={(e) => { setSmartGroup(e.target.checked); try { localStorage.setItem('apf.smart', e.target.checked ? '1' : '0'); } catch { /* ignore */ } }} />
+                        <span><b>Smart grouping</b>: like Google Photos, also include faces that closely match several of your confident matches</span>
+                      </label>
+                      <label className="toggle-row small">Sensitivity
+                        <select value={preset} onChange={(e) => setPreset(e.target.value as Preset)}>
+                          <option value="strict">Strict</option>
+                          <option value="balanced">Balanced</option>
+                          <option value="relaxed">Relaxed</option>
+                        </select>
+                      </label>
+                    </details>
+                  </div>
+                </section>
+              </div>
+              <p className="privacy small">
+                🔒 Face matching runs in your browser. Your selfie and face data stay in this tab only and are deleted when you close it, or <button className="link" onClick={clearFaceData}>clear them now</button>.
+              </p>
+            </aside>
+
+            <section className="results-col" aria-label="Your photos">
+              <div className="results-head">
+                <div>
+                  <h2>{matches.length ? 'Photos with you' : 'Your photos will appear here'}</h2>
+                  <div className="metrics">
+                    <Metric value={processed} label={`of ${photos.length.toLocaleString()} scanned`} />
+                    <Metric value={facesDetected} label="faces checked" />
+                    <Metric value={confident} label="photos with you" strong />
+                    {counts.review > 0 && <Metric value={counts.review} label="to check" />}
+                  </div>
+                </div>
+                {matches.length > 0 && (
+                  <div className="seg" role="group" aria-label="View">
+                    <button className={viewMode === 'grid' ? 'on' : ''} onClick={() => setView('grid')} aria-pressed={viewMode === 'grid'}>Grid</button>
+                    <button className={viewMode === 'list' ? 'on' : ''} onClick={() => setView('list')} aria-pressed={viewMode === 'list'}>List</button>
+                  </div>
                 )}
               </div>
-            </section>
 
-            <section className="stats">
-              <Stat label="Photos Scanned" value={processed} sub={photos.length ? `of ${photos.length.toLocaleString()}` : ''} />
-              <Stat label="Faces Detected" value={facesDetected} />
-              <Stat label="Matches Found" value={matches.length} sub={matches.length ? `${counts.strong} strong · ${counts.review} to review` : ''} />
-              <Stat label="Selected Photographs" value={selected.size} />
-            </section>
+              {matches.length === 0 && (
+                <div className="empty">
+                  <div className="empty-frame" aria-hidden="true"><Brackets /></div>
+                  {searching ? <p>Scanning… photos with your face will show up here as soon as they're found.</p>
+                    : searchDone ? <p>No photos with your face yet. Try <b>Relaxed</b> sensitivity in Search options, or add a clearer selfie.</p>
+                    : <p>Only photos where your face is found, alone or in a group, are shown here. Photos without you are never listed.</p>}
+                </div>
+              )}
 
-            {(matches.length > 0 || searchDone) && (
-              <section className="card results">
-                <div className="results-head">
-                  <div>
-                    <h2>Your matching photos</h2>
-                    <p className="muted small">Scores are similarity indicators, not identity verification. Tap <b>✓ Me</b> or <b>✕ Not me</b> on any photo — the search learns from your answers and updates instantly.</p>
-                    <label className="smart-toggle small" title="Like Google Photos: faces that closely match several of your confident matches are added to your face group, and outfit colour helps with borderline faces.">
-                      <input type="checkbox" checked={smartGroup} onChange={(e) => { setSmartGroup(e.target.checked); try { localStorage.setItem('apf.smart', e.target.checked ? '1' : '0'); } catch { /* ignore */ } }} />
-                      <span>Smart grouping (Google Photos-style)</span>
-                    </label>
-                    {(confirmed.size > 0 || rejected.size > 0) && <p className="learn-note small">Learning from {confirmed.size} confirmed and {rejected.size} rejected photo(s).</p>}
-                  </div>
-                  <div className="controls">
-                    <div className="seg" role="group" aria-label="View">
-                      <button className={viewMode === 'grid' ? 'on' : ''} onClick={() => setView('grid')} aria-pressed={viewMode === 'grid'}>▦ Grid</button>
-                      <button className={viewMode === 'list' ? 'on' : ''} onClick={() => setView('list')} aria-pressed={viewMode === 'list'}>☰ List</button>
-                    </div>
-                    <label className="small">Sort{' '}
-                      <select value={`${sort.key}:${sort.dir}`} onChange={(e) => { const [k, d] = e.target.value.split(':'); setSort({ key: k as SortKey, dir: Number(d) as 1 | -1 }); }}>
-                        <option value="match:-1">Match: highest first</option>
-                        <option value="match:1">Match: lowest first</option>
-                        <option value="name:1">File name: A → Z</option>
-                        <option value="name:-1">File name: Z → A</option>
-                        <option value="folder:1">Folder: A → Z</option>
-                        <option value="folder:-1">Folder: Z → A</option>
-                        <option value="faces:-1">Faces: most first</option>
-                        <option value="faces:1">Faces: fewest first</option>
-                      </select>
-                    </label>
-                    <label className="small">Sensitivity{' '}
-                      <select value={preset} onChange={(e) => setPreset(e.target.value as Preset)}>
-                        <option value="strict">Strict</option>
-                        <option value="balanced">Balanced</option>
-                        <option value="relaxed">Relaxed</option>
-                      </select>
-                    </label>
-                  </div>
-                </div>
-                <div className="toolbar">
-                  <div className="chips">
-                    {(['all', 'strong', 'likely', 'review'] as const).map((f) => (
-                      <button key={f} className={`chip ${filter === f ? 'active' : ''}`} onClick={() => setFilter(f)}>
-                        {f === 'all' ? `All (${matches.length})` : `${BAND_LABEL[f]} (${counts[f]})`}
-                      </button>
-                    ))}
-                    <span className="chip-sep" aria-hidden="true" />
-                    {(['p70', 'p90'] as const).map((f) => (
-                      <button key={f} className={`chip chip-pct ${filter === f ? 'active' : ''}`} onClick={() => setFilter(f)} title={`Photos with ${f === 'p70' ? 70 : 90}% or higher similarity`}>
-                        {f === 'p70' ? '≥ 70%' : '≥ 90%'} ({pctCounts[f]})
-                      </button>
-                    ))}
-                  </div>
-                  <div className="btn-row">
-                    <button className="btn btn-ghost btn-sm" onClick={() => setSelected(new Set(visible.map((m) => m.photo.id).concat([...selected])))} disabled={!visible.length}>Select all</button>
-                    <button className="btn btn-ghost btn-sm" onClick={() => setSelected(new Set())} disabled={!selected.size}>Deselect all</button>
-                    <button className="btn btn-primary btn-sm" onClick={doZip} disabled={!selected.size || !!zipState}>
-                      {zipState ? `Preparing ZIP ${zipState.done}/${zipState.total}…` : `Download selected (${selected.size}) as ZIP`}
-                    </button>
-                  </div>
-                </div>
-                {searchDone && matches.length === 0 && (
-                  <div className="empty">No matching photos found. Try the <b>Relaxed</b> sensitivity or a clearer reference photo.</div>
-                )}
-                {failedCount > 0 && searchDone && <p className="muted small">{failedCount} photo(s) could not be analysed (no preview available or no access).</p>}
-                {viewMode === 'grid' ? (
-                  <div className="grid">
-                    {visible.map((m) => (
-                      <Tile key={m.photo.id} m={m} checked={selected.has(m.photo.id)}
-                        onToggle={() => toggle(m.photo.id)} onOpen={() => setPreview(m.photo)} onDownload={() => doOne(m.photo)}
-                        onMe={() => markMe(m.photo.id)} onNotMe={() => markNotMe(m.photo.id)} client={clientRef.current} />
-                    ))}
-                  </div>
-                ) : (
-                  <div className="list" role="table" aria-label="Matching photos">
-                    <div className="list-head" role="row">
-                      <span />
-                      <span>Photo</span>
-                      {([['name', 'File name'], ['folder', 'Folder'], ['match', 'Match'], ['faces', 'Faces']] as const).map(([k, label]) => (
-                        <button key={k} className={`sort-h ${sort.key === k ? 'on' : ''}`} onClick={() => sortBy(k)} aria-sort={sort.key === k ? (sort.dir === 1 ? 'ascending' : 'descending') : 'none'}>
-                          {label} <span className="arrow">{sort.key === k ? (sort.dir === 1 ? '▲' : '▼') : '↕'}</span>
+              {matches.length > 0 && (
+                <>
+                  <div className="toolbar">
+                    <div className="chips" role="group" aria-label="Filter">
+                      {([
+                        ['all', `All matches`, confident],
+                        ['strong', BAND_LABEL.strong, counts.strong],
+                        ['likely', BAND_LABEL.likely, counts.likely],
+                        ['p90', '90%+', pctCounts.p90],
+                        ['p70', '70%+', pctCounts.p70],
+                        ['review', 'To check', counts.review],
+                      ] as const).map(([f, label, n]) => (
+                        <button key={f} className={`chip ${filter === f ? 'active' : ''} ${f === 'review' ? 'chip-review' : ''}`} onClick={() => setFilter(f)} aria-pressed={filter === f}>
+                          {label} <span className="chip-n">{n}</span>
                         </button>
                       ))}
-                      <span>Actions</span>
                     </div>
-                    {visible.map((m) => (
-                      <Row key={m.photo.id} m={m} checked={selected.has(m.photo.id)}
-                        onToggle={() => toggle(m.photo.id)} onOpen={() => setPreview(m.photo)} onDownload={() => doOne(m.photo)}
-                        onMe={() => markMe(m.photo.id)} onNotMe={() => markNotMe(m.photo.id)} client={clientRef.current} />
-                    ))}
+                    <label className="sort small">Sort
+                      <select value={`${sort.key}:${sort.dir}`} onChange={(e) => { const [k, d] = e.target.value.split(':'); setSort({ key: k as SortKey, dir: Number(d) as 1 | -1 }); }}>
+                        <option value="match:-1">Best match first</option>
+                        <option value="match:1">Weakest match first</option>
+                        <option value="name:1">File name A–Z</option>
+                        <option value="name:-1">File name Z–A</option>
+                        <option value="folder:1">Folder A–Z</option>
+                        <option value="folder:-1">Folder Z–A</option>
+                        <option value="faces:-1">Most faces first</option>
+                        <option value="faces:1">Fewest faces first</option>
+                      </select>
+                    </label>
                   </div>
-                )}
-              </section>
-            )}
+                  {filter === 'review' && <p className="note">These faces look a bit like you but the match is weak. Mark each with <b>✓ Me</b> or <b>✕ Not me</b>; your answers improve the other results instantly.</p>}
+                  {(confirmed.size > 0 || rejected.size > 0) && <p className="learn-note small">Learning from {confirmed.size} confirmed and {rejected.size} rejected photo(s).</p>}
+                  {failedCount > 0 && searchDone && <p className="muted small">{failedCount} photo(s) couldn't be analysed (no preview available or no access).</p>}
 
-            <section className="privacy muted small">
-              🔒 Privacy: face matching runs entirely in your browser. Your reference photos and the face data of event photos are kept in this tab's memory only and are deleted when you close this tab or click{' '}
-              <button className="link" onClick={clearFaceData}>Clear my face data</button>. Photos are read with your own Microsoft 365 permissions.
+                  {viewMode === 'grid' ? (
+                    <div className="grid">
+                      {visible.map((m) => (
+                        <Tile key={m.photo.id} m={m} checked={selected.has(m.photo.id)}
+                          onToggle={() => toggle(m.photo.id)} onOpen={() => setPreview(m.photo)} onDownload={() => doOne(m.photo)}
+                          onMe={() => markMe(m.photo.id)} onNotMe={() => markNotMe(m.photo.id)} client={clientRef.current} />
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="list" role="table" aria-label="Matching photos">
+                      <div className="list-head" role="row">
+                        <span />
+                        <span>Photo</span>
+                        {([['name', 'File name'], ['folder', 'Folder'], ['match', 'Match'], ['faces', 'Faces']] as const).map(([k, label]) => (
+                          <button key={k} className={`sort-h ${sort.key === k ? 'on' : ''}`} onClick={() => sortBy(k)} aria-sort={sort.key === k ? (sort.dir === 1 ? 'ascending' : 'descending') : 'none'}>
+                            {label} <span className="arrow">{sort.key === k ? (sort.dir === 1 ? '▲' : '▼') : '↕'}</span>
+                          </button>
+                        ))}
+                        <span>Actions</span>
+                      </div>
+                      {visible.map((m) => (
+                        <Row key={m.photo.id} m={m} checked={selected.has(m.photo.id)}
+                          onToggle={() => toggle(m.photo.id)} onOpen={() => setPreview(m.photo)} onDownload={() => doOne(m.photo)}
+                          onMe={() => markMe(m.photo.id)} onNotMe={() => markNotMe(m.photo.id)} client={clientRef.current} />
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
             </section>
-          </>
-        )}
-      </main>
+          </main>
+
+          {matches.length > 0 && (
+            <div className={`selection-bar ${selected.size ? 'has' : ''}`} role="region" aria-label="Selection">
+              <span className="sel-count"><b>{selected.size}</b> selected</span>
+              <button className="btn btn-ghost-light btn-sm" onClick={() => setSelected(new Set(visible.map((m) => m.photo.id).concat([...selected])))} disabled={!visible.length}>Select all {visible.length}</button>
+              <button className="btn btn-ghost-light btn-sm" onClick={() => setSelected(new Set())} disabled={!selected.size}>Clear</button>
+              <button className="btn btn-primary" onClick={doZip} disabled={!selected.size || !!zipState}>
+                {zipState ? `Preparing ZIP ${zipState.done}/${zipState.total}…` : `Download ${selected.size || ''} as ZIP`}
+              </button>
+            </div>
+          )}
+        </>
+      )}
 
       <footer className="moments footer-banner" aria-label="Group pics example">
         <div className="moments-title">📸 Group pics Example</div>
@@ -783,13 +816,18 @@ export default function App() {
   );
 }
 
-function Stat({ label, value, sub }: { label: string; value: number; sub?: string }) {
+/** The face-detection frame: four corner brackets. Used for the logo, selfies, face crops and empty states. */
+function Brackets() {
   return (
-    <div className="stat">
-      <div className="stat-label">{label}</div>
-      <div className="stat-value">{value.toLocaleString()}</div>
-      <div className="stat-sub">{sub || '\u00a0'}</div>
-    </div>
+    <span className="brackets" aria-hidden="true"><i /><i /><i /><i /></span>
+  );
+}
+
+function Metric({ value, label, strong }: { value: number; label: string; strong?: boolean }) {
+  return (
+    <span className={`metric ${strong ? 'strong' : ''}`}>
+      <b>{value.toLocaleString()}</b> {label}
+    </span>
   );
 }
 
@@ -836,8 +874,11 @@ function FaceCrop({ src, box }: { src: string; box: FaceHit['box'] }) {
   const top = aspect ? -(cy * aspect / bw) * 100 + 50 : 0; // % of container width
   return (
     <span className="facecrop" aria-hidden="true">
-      <img src={src} alt="" onLoad={(e) => setAspect(e.currentTarget.naturalHeight / e.currentTarget.naturalWidth)}
-        style={{ width: `${scale}%`, left: `${left}%`, top: `${top}%`, visibility: aspect ? 'visible' : 'hidden' }} />
+      <span className="facecrop-clip">
+        <img src={src} alt="" onLoad={(e) => setAspect(e.currentTarget.naturalHeight / e.currentTarget.naturalWidth)}
+          style={{ width: `${scale}%`, left: `${left}%`, top: `${top}%`, visibility: aspect ? 'visible' : 'hidden' }} />
+      </span>
+      <Brackets />
     </span>
   );
 }
@@ -850,15 +891,19 @@ function Tile(props: ItemProps) {
     <div className={`tile ${checked ? 'selected' : ''}`}>
       <button className="tile-img" onClick={props.onOpen} aria-label={`Preview ${photo.name}`}>
         {src ? <img src={src} alt={photo.name} loading="lazy" onError={onError} /> : <div className="noimg">No preview</div>}
-        <span className={`badge badge-${band}`}>{m.confirmed ? '✓ Confirmed' : `${similarityPercent(best.distance)}% · ${BAND_LABEL[band]}`}</span>{VIA_LABEL[m.via] && <span className="via-tag" title={VIA_TITLE[m.via]}>{VIA_LABEL[m.via]}</span>}
-        {m.faceCount > 1 && <span className="faces-pill">👥 {m.faceCount}</span>}
+        {src && <span className="tile-face"><FaceCrop src={src} box={best.box} /></span>}
+        <span className="tile-tags">
+          <span className={`badge badge-${band}`}>{m.confirmed ? '✓ Confirmed' : `${similarityPercent(best.distance)}% ${BAND_LABEL[band]}`}</span>
+          {VIA_LABEL[m.via] && <span className="via-tag" title={VIA_TITLE[m.via]}>{VIA_LABEL[m.via]}</span>}
+        </span>
+        {m.faceCount > 1 && <span className="faces-pill" title={`${m.faceCount} faces in this photo`}>👥 {m.faceCount}</span>}
       </button>
       <label className="tile-check">
         <input type="checkbox" checked={checked} onChange={props.onToggle} aria-label={`Select ${photo.name}`} />
       </label>
       <div className="tile-meta">
         <div className="tile-name" title={photo.name}>{photo.name}</div>
-        <div className="tile-path" title={photo.folderPath}>📁 {photo.folderPath}</div>
+        <div className="tile-path" title={photo.folderPath}>{photo.folderPath}</div>
         <div className="tile-actions">
           <Feedback m={m} onMe={props.onMe} onNotMe={props.onNotMe} />
           <button className="link small" onClick={props.onDownload}>Download</button>
@@ -880,8 +925,8 @@ function Row(props: ItemProps) {
         {src && <FaceCrop src={src} box={best.box} />}
       </button>
       <span className="row-name" title={photo.name}>{photo.name}</span>
-      <span className="row-path" title={photo.folderPath}>📁 {photo.folderPath}</span>
-      <span><span className={`badge inline badge-${band}`}>{m.confirmed ? '✓ Confirmed' : `${similarityPercent(best.distance)}% · ${BAND_LABEL[band]}`}</span>{VIA_LABEL[m.via] && <span className="via-tag" title={VIA_TITLE[m.via]}>{VIA_LABEL[m.via]}</span>}</span>
+      <span className="row-path" title={photo.folderPath}>{photo.folderPath}</span>
+      <span><span className={`badge inline badge-${band}`}>{m.confirmed ? '✓ Confirmed' : `${similarityPercent(best.distance)}% ${BAND_LABEL[band]}`}</span>{VIA_LABEL[m.via] && <span className="via-tag" title={VIA_TITLE[m.via]}>{VIA_LABEL[m.via]}</span>}</span>
       <span className="row-faces">{m.faceCount}</span>
       <span className="row-actions">
         <Feedback m={m} onMe={props.onMe} onNotMe={props.onNotMe} />
