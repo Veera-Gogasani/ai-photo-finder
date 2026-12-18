@@ -61,7 +61,7 @@ export default function App() {
   const [processed, setProcessed] = useState(0);
   const [facesDetected, setFacesDetected] = useState(0);
   const [preset, setPreset] = useState<Preset>('balanced');
-  const [filter, setFilter] = useState<'all' | MatchBand>('all');
+  const [filter, setFilter] = useState<'all' | MatchBand | 'p70' | 'p90'>('all');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [preview, setPreview] = useState<PhotoItem | null>(null);
   const [zipState, setZipState] = useState<{ done: number; total: number } | null>(null);
@@ -312,7 +312,12 @@ export default function App() {
     setToast('Removed. Similar-looking faces will be filtered out.');
   };
   const setView = (v: 'grid' | 'list') => { setViewMode(v); try { localStorage.setItem('apf.view', v); } catch { /* ignore */ } };
-  const visible = filter === 'all' ? matches : matches.filter((m) => m.band === filter);
+  const pct = (m: Match) => (m.confirmed ? 100 : similarityPercent(m.best.distance));
+  const visible = filter === 'all' ? matches
+    : filter === 'p70' ? matches.filter((m) => pct(m) >= 70)
+    : filter === 'p90' ? matches.filter((m) => pct(m) >= 90)
+    : matches.filter((m) => m.band === filter);
+  const pctCounts = { p70: matches.filter((m) => pct(m) >= 70).length, p90: matches.filter((m) => pct(m) >= 90).length };
   const counts = useMemo(() => {
     const c = { strong: 0, likely: 0, review: 0 };
     matches.forEach((m) => (c[m.band as 'strong'] += 1));
@@ -610,6 +615,12 @@ export default function App() {
                     {(['all', 'strong', 'likely', 'review'] as const).map((f) => (
                       <button key={f} className={`chip ${filter === f ? 'active' : ''}`} onClick={() => setFilter(f)}>
                         {f === 'all' ? `All (${matches.length})` : `${BAND_LABEL[f]} (${counts[f]})`}
+                      </button>
+                    ))}
+                    <span className="chip-sep" aria-hidden="true" />
+                    {(['p70', 'p90'] as const).map((f) => (
+                      <button key={f} className={`chip chip-pct ${filter === f ? 'active' : ''}`} onClick={() => setFilter(f)} title={`Photos with ${f === 'p70' ? 70 : 90}% or higher similarity`}>
+                        {f === 'p70' ? '≥ 70%' : '≥ 90%'} ({pctCounts[f]})
                       </button>
                     ))}
                   </div>

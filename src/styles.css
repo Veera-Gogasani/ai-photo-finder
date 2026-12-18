@@ -213,3 +213,5 @@ h3 { font-size: 17px; }
   .row-check { grid-area: c; align-self: start; } .row-thumb { grid-area: t; } .row-name { grid-area: n; } .row-path { grid-area: p; }
   .row > span:nth-of-type(3) { grid-area: b; } .row-faces { display: none; } .row-actions { grid-area: a; justify-content: flex-start; }
 }
+.chip-sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
+.chip-pct { font-weight: 700; }
